@@ -327,6 +327,12 @@ def run(
         format="%(asctime)s %(name)s %(levelname)s: %(message)s",
     )
     quiet_noisy_loggers()
+    # Review F8: refuse a decision mode that cannot fire on a short event,
+    # before opening audio or the model.
+    problem = cfg.inference.trigger_mode_problem()
+    if problem is not None:
+        log.error("refusing to start inference: %s", problem)
+        raise SystemExit(f"refusing to start inference: {problem}")
 
     active_requested = _active_requested_classes(cfg, targets_override)
     active_trigger_classes = {c for c in active_requested if c != "_negative"}

@@ -1636,7 +1636,10 @@ class InferenceCfg(BaseModel):
     # training/frozen-test clips were built (onset-centered), so brief transients
     # (e.g. glass clinks) are no longer missed by the temporal-consensus gate.
     # The onset detector params come from the [onset] block (same as recording).
-    onset_gating_enabled: bool = False
+    # On by default (review F8): the sliding path with smoothing needs a score
+    # held high for seconds and cannot fire on a 0.2 s event; the runtime
+    # refuses that combination (see `trigger_mode_problem`).
+    onset_gating_enabled: bool = True
     # When False, live inference fires on the raw per-window probability the
     # moment it crosses threshold (no median / EMA / hysteresis / consecutive
     # frames). This makes the live decision identical to the frozen-test
@@ -1674,6 +1677,27 @@ class InferenceCfg(BaseModel):
                 return [int(part.strip()) for part in stripped.split(",") if part.strip()]
             return [int(stripped)]
         return value
+
+    def trigger_mode_problem(self) -> str | None:
+        """Why this decision mode cannot fire on a short event, or None.
+
+        Review F8: without onset gating the runtime slides a window every
+        `hop_ms`, and smoothing (median, EMA, hysteresis, N consecutive
+        windows) then needs the score held above threshold for several hops.
+        A 0.2 s clink fills at most one window, so it never fires. Offline
+        scoring may still simulate this mode; the live runtime refuses it.
+        It is not a schema error, so older bundles that froze these keys still
+        load (the edge config decides the mode).
+        """
+        if self.onset_gating_enabled or not self.smoothing_enabled:
+            return None
+        return (
+            "[inference] onset_gating_enabled = false with smoothing_enabled = true "
+            f"needs a score held high over {self.consecutive_frames} smoothed windows "
+            f"at a {self.hop_ms} ms hop and cannot fire on a short event. Set "
+            "onset_gating_enabled = true (recommended), or smoothing_enabled = false "
+            "for per-window sliding decisions."
+        )
 
     @model_validator(mode="after")
     def _check_inference(self) -> "InferenceCfg":
@@ -2553,7 +2577,8 @@ auto_test_rules = ["fixed@0.90"]
 # bundle and cannot be changed here.
 inference_channels = [0]
 multi_mic_mode = "max" # max | best | mean | single
-smoothing_enabled = true
+onset_gating_enabled = true # score one onset-centred window per transient
+smoothing_enabled = true # sliding mode only; ignored with onset gating
 default_threshold = 0.9
 margin_to_second_best = 0.08
 negative_max = 0.5

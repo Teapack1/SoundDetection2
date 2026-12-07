@@ -650,6 +650,18 @@ def doctor_deploy(cfg: Config, project_id: str) -> list[Check]:
                    f"INT8={'✓' if int8.exists() else '✗'} "
                    f"FP16={'✓' if fp16.exists() else '✗'}"))
 
+    # --- (a2) decision mode can fire on a short event? (review F8) ---
+    problem = cfg.inference.trigger_mode_problem()
+    if problem is not None:
+        out.append(_fail("trigger mode", problem,
+                         "set [inference] onset_gating_enabled = true in config.toml"))
+    else:
+        out.append(_ok(
+            "trigger mode",
+            "onset-gated" if cfg.inference.onset_gating_enabled
+            else "sliding, per-window (no smoothing)",
+        ))
+
     # --- (b) thresholds: calibrated, and actually in use? (review F7) ---
     from sed.config import edge_threshold_classes, threshold_provenance
 

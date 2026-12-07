@@ -99,6 +99,9 @@ class RealtimeInference:
         model_precision: str | None = None,
         max_consecutive_errors: int = 10,
     ):
+        problem = cfg.inference.trigger_mode_problem()
+        if problem is not None:
+            raise ValueError(f"refusing to start inference: {problem}")
         self.cfg = cfg
         # Supervision (review F1): a window that raises is logged and skipped;
         # this many failures in a row means the loop is broken, so it stops
