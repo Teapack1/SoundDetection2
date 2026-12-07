@@ -262,7 +262,9 @@ The live bars refresh every `[inference] hop_ms` (default 300 ms). With `onset_g
 
 ### Mine Detections (collect hard examples live)
 
-Save detected clips during live inference for review. Set which classes to mine in `[targets]` (`mine = true`, including `_negative`); mining shares each class's `threshold`.
+Save detected clips during live inference for review. Set which classes to mine in `[targets]` (`mine = true`, including `_negative`); a class is mined at its `mine_threshold`, else at its `threshold`.
+
+A `threshold` set in `[targets]` (in the edge `config.toml` or frozen into the bundle) wins over the bundle's calibrated `[thresholds]`. The runtime prints a `Thresholds:` line at start with each class's value and source, and `sed check deploy` warns when a `[targets]` threshold hides a calibrated value. Leave `threshold` out of `[targets]` to use the calibrated one.
 
 ```toml
 [targets]
@@ -274,10 +276,10 @@ _negative   = { enabled = false, mine = true, threshold = 0.5 }   # capture fals
 uv run sed inference --project <project_id> --verbose live --no-artnet --mine
 ```
 
-* Saves `data_library/mined/<predicted_class>/<clip>.wav` + a trainable mined sidecar labeled as the predicted class.
+* Saves `data_library/mined/<predicted_class>/<clip>.wav` + a sidecar labeled as the predicted class with `review_status = "pending"`. Pending clips never reach a training set.
 * Multichannel mined clips are split into per-channel mono clips right after saving (`[mining] split_channels`; `--no-split` keeps them whole); training uses the channel of the microphone that fired.
 * Only onset-gated windows above the class threshold are saved (live bars show a `Mined:` counter).
-* Mined buckets appear in Inspect Library as `bucket=mined` and are automatically assigned to `_negative` per inference session. Preview them in the Inspect **Mined** tab and remove or reassign the source rules as needed.
+* Mined buckets appear in Inspect Library as `bucket=mined`. Listen to them in the Inspect **Mined** tab and triage each clip: accept it as `_negative` or reclassify it to the right class. Nothing is assigned to `_negative` automatically; older automatic mined rules are removed on the next compose.
 
 ---
 

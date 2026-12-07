@@ -2943,6 +2943,94 @@ def load_config_for_inference_model(project_id: str, model_id: str = "") -> Conf
     return Config.model_validate(cfg.model_dump(mode="json"))
 
 
+# Where one class's effective decision threshold comes from (review F7). The
+# order mirrors `Config.class_threshold`.
+THRESHOLD_SOURCE_EDGE = "edge override"
+THRESHOLD_SOURCE_BUNDLE_TARGET = "bundle target"
+THRESHOLD_SOURCE_CALIBRATED = "bundle calibrated"
+THRESHOLD_SOURCE_DEFAULT = "default_threshold"
+
+
+class ThresholdProvenance(BaseModel):
+    """One target class's effective threshold and the value it shadows.
+
+    ``calibrated`` is the bundle's ``[thresholds]`` entry for the class (what
+    `sed calibrate` writes into runtime_settings.json), or None. A ``[targets]``
+    threshold, from the edge config.toml or frozen into the bundle, wins over
+    it; `overrides_calibration` says when that changes the value.
+    """
+
+    class_name: str
+    value: float
+    source: str
+    calibrated: float | None = None
+
+    @property
+    def overrides_calibration(self) -> bool:
+        return (
+            self.calibrated is not None
+            and self.source != THRESHOLD_SOURCE_CALIBRATED
+            and abs(self.value - self.calibrated) > 1e-6
+        )
+
+    def describe(self) -> str:
+        text = f"{self.class_name} {self.value:.2f} ({self.source}"
+        if self.calibrated is not None and self.source != THRESHOLD_SOURCE_CALIBRATED:
+            text += f", bundle calibrated {self.calibrated:.2f}"
+        return text + ")"
+
+
+def threshold_provenance(
+    cfg: Config,
+    *,
+    edge_threshold_classes: set[str] | frozenset[str] = frozenset(),
+    classes: list[str] | None = None,
+) -> list[ThresholdProvenance]:
+    """Explain `Config.class_threshold` for each target-role class.
+
+    ``edge_threshold_classes`` names the classes whose ``[targets]`` entry in
+    the edge config.toml sets ``threshold`` (see `edge_threshold_classes`);
+    any other ``[targets]`` threshold was frozen into the bundle.
+    """
+    names = list(cfg.model.classes) if classes is None else list(classes)
+    out: list[ThresholdProvenance] = []
+    for cls in names:
+        if cfg._role_for(cls) != "target":
+            continue
+        calibrated = cfg.thresholds.get(cls)
+        calibrated = float(calibrated) if calibrated is not None else None
+        target = cfg.targets.get(cls)
+        if target is not None and target.threshold is not None:
+            source = (
+                THRESHOLD_SOURCE_EDGE if cls in edge_threshold_classes
+                else THRESHOLD_SOURCE_BUNDLE_TARGET
+            )
+        elif calibrated is not None:
+            source = THRESHOLD_SOURCE_CALIBRATED
+        else:
+            source = THRESHOLD_SOURCE_DEFAULT
+        out.append(ThresholdProvenance(
+            class_name=cls,
+            value=cfg.class_threshold(cls),
+            source=source,
+            calibrated=calibrated,
+        ))
+    return out
+
+
+def edge_threshold_classes(project_id: str) -> set[str]:
+    """Classes whose edge config.toml ``[targets]`` entry sets ``threshold``.
+
+    `load_config_for_inference_model` lets these entries replace the bundle's,
+    so their threshold wins over a calibrated bundle value.
+    """
+    try:
+        edge = load_config(project_id)
+    except FileNotFoundError:
+        return set()
+    return {cls for cls, target in edge.targets.items() if target.threshold is not None}
+
+
 def load_config_for_inference(project_id: str) -> Config:
     """Load the active model's config plus generated runtime settings."""
     return load_config_for_inference_model(project_id)

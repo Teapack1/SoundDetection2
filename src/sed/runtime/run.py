@@ -27,8 +27,11 @@ from rich.table import Table
 from sed.config import (
     Config,
     ProjectLayout,
+    ThresholdProvenance,
+    edge_threshold_classes,
     load_config_for_inference,
     resolve_active_model_dir,
+    threshold_provenance,
 )
 from sed.lighting.artnet import ArtnetController, trigger_to_target
 from sed.runtime.health import RuntimeHealth
@@ -342,6 +345,21 @@ def run(
         if "_negative" in active_requested:
             log.info("_negative selected for observation only; it does not send ArtNet")
 
+    # Review F7: say where each firing class's threshold comes from, and warn
+    # when a [targets] threshold hides a calibrated bundle value.
+    threshold_sources = threshold_provenance(
+        cfg,
+        edge_threshold_classes=edge_threshold_classes(project_id),
+        classes=[c for c in cfg.model.classes if c in active_trigger_classes],
+    )
+    for item in threshold_sources:
+        log.info("threshold source: %s", item.describe())
+        if item.overrides_calibration:
+            log.warning(
+                "threshold for %s is %.2f from %s, not the bundle's calibrated %.2f",
+                item.class_name, item.value, item.source, item.calibrated,
+            )
+
     publisher = EventPublisher(cfg.zmq.publish_endpoint)
     artnet = ArtnetController(cfg) if (with_artnet and cfg.artnet.enabled) else None
 
@@ -387,6 +405,7 @@ def run(
             live=live,
             verbose=verbose,
             mining_enabled=miner is not None,
+            threshold_sources=threshold_sources,
         ):
             console.print(line)
 
@@ -709,6 +728,7 @@ def _startup_lines(
     live: bool,
     verbose: bool,
     mining_enabled: bool,
+    threshold_sources: list[ThresholdProvenance] | None = None,
 ) -> list[str]:
     layout = ProjectLayout(project_id)
     model_dir = resolve_active_model_dir(layout, cfg.deploy.active_model)
@@ -719,7 +739,7 @@ def _startup_lines(
         cfg.inference.inference_channels,
         cfg.audio.microphone_type,
     )
-    return [
+    lines = [
         (
             f"Project: {project_id} | active model: {active_model}"
         ),
@@ -748,6 +768,9 @@ def _startup_lines(
             f"| live monitor {'on' if live and verbose else 'off'}"
         ),
     ]
+    if threshold_sources:
+        lines.insert(4, "Thresholds: " + " | ".join(t.describe() for t in threshold_sources))
+    return lines
 
 
 def _format_heartbeat(runtime: RealtimeInference) -> str:

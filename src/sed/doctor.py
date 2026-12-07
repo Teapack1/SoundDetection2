@@ -639,7 +639,6 @@ def doctor_deploy(cfg: Config, project_id: str) -> list[Check]:
         return out
     out.append(_ok("deployment slot",
                    f"{model_dir.name} classes={list(cfg.model.classes)}"))
-    deployed_classes = list(cfg.model.classes)
 
     int8 = model_dir / "model_int8.xml"
     fp16 = model_dir / "model_fp16.xml"
@@ -651,24 +650,51 @@ def doctor_deploy(cfg: Config, project_id: str) -> list[Check]:
                    f"INT8={'✓' if int8.exists() else '✗'} "
                    f"FP16={'✓' if fp16.exists() else '✗'}"))
 
-    # --- (b) thresholds calibrated? ---
-    calibrated = [c for c in deployed_classes if c != "_negative" and c in cfg.thresholds]
-    needed = [c for c in deployed_classes if c != "_negative"]
-    if not calibrated:
+    # --- (b) thresholds: calibrated, and actually in use? (review F7) ---
+    from sed.config import edge_threshold_classes, threshold_provenance
+
+    sources = threshold_provenance(
+        cfg, edge_threshold_classes=edge_threshold_classes(project_id),
+    )
+    calibrated = [t for t in sources if t.calibrated is not None]
+    if not sources:
         out.append(_warn(
             "thresholds",
-            "no per-class thresholds set; using defaults",
+            "no target classes fire in this deployment",
+            "enable at least one class in [targets]",
+        ))
+    elif not calibrated:
+        out.append(_warn(
+            "thresholds",
+            "no calibrated thresholds in the bundle: "
+            + " ".join(t.describe() for t in sources),
             "run `sed calibrate --project " + project_id + "` against negatives",
         ))
-    elif set(calibrated) < set(needed):
+    elif len(calibrated) < len(sources):
+        missing = sorted(t.class_name for t in sources if t.calibrated is None)
         out.append(_warn(
             "thresholds",
-            f"some classes uncalibrated: {set(needed) - set(calibrated)}",
+            f"some classes uncalibrated: {missing}",
             "run `sed calibrate` again",
         ))
-    else:
-        out.append(_ok("thresholds",
-                       " ".join(f"{c}={cfg.thresholds[c]:.2f}" for c in calibrated)))
+    overrides = [t for t in sources if t.overrides_calibration]
+    if overrides:
+        edge = [t.class_name for t in overrides if t.source == "edge override"]
+        fix = (
+            "remove `threshold` from [targets]."
+            + ", [targets].".join(edge)
+            + " in the edge config.toml to use the calibrated value"
+            if edge else
+            "re-export the bundle without [targets] thresholds, or re-calibrate"
+        )
+        out.append(_warn(
+            "threshold override",
+            "a [targets] threshold hides the calibrated one: "
+            + " ".join(t.describe() for t in overrides),
+            fix,
+        ))
+    elif sources and len(calibrated) == len(sources):
+        out.append(_ok("thresholds", " ".join(t.describe() for t in sources)))
 
     # --- (c) load model & measure latency ---
     try:
