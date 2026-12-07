@@ -33,7 +33,7 @@ from sed.config import (
     resolve_active_model_dir,
     threshold_provenance,
 )
-from sed.lighting.artnet import ArtnetController, trigger_to_target
+from sed.lighting.artnet import ArtnetController
 from sed.runtime.health import RuntimeHealth
 from sed.runtime.infer import RealtimeInference, RuntimeDetection
 from sed.runtime.manifest import resolve_runtime_artifact
@@ -435,10 +435,7 @@ def run(
         state.freeze_probs = dict(runtime.stats.get("last_smoothed", {}) or state.last_probs)
         state.freeze_class = ev.class_name
         if artnet is not None:
-            target = trigger_to_target(cfg, ev.class_name)
-            if target is not None:
-                ch, value = target
-                artnet.fire(ch, peak=value)
+            artnet.fire_class(ev.class_name)
 
     def on_frame(probs: dict[str, float]) -> None:
         state.last_probs = probs

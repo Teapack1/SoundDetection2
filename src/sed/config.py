@@ -1783,6 +1783,22 @@ class ArtnetCfg(BaseModel):
     target_ip: str = ""
     universe: int = 0
     fps: int = 30
+    # How long a trigger's value stays on its channel before it returns to 0
+    # (review F12). The value is a code the lighting controller maps to a
+    # scene, so it is sent as a step; fades belong to the controller.
+    hold_ms: int = 600
+
+    @model_validator(mode="after")
+    def _check_artnet(self) -> "ArtnetCfg":
+        if self.fps <= 0:
+            raise ValueError("[artnet] fps must be positive")
+        frame_ms = 1000.0 / self.fps
+        if self.hold_ms < 2 * frame_ms:
+            raise ValueError(
+                f"[artnet] hold_ms must cover at least two frames at {self.fps} fps "
+                f"({2 * frame_ms:.0f} ms) so the controller sees the value"
+            )
+        return self
 
 
 class ZmqCfg(BaseModel):
@@ -1849,6 +1865,11 @@ class TargetCfg(BaseModel):
                     trainable but still pool into the shared veto gate and
                     false-alarm metric.
       - `channel` / `value`  DMX channel + value sent on trigger.
+      - `artnet_mode` "step" (default) holds `value` for `[artnet] hold_ms`,
+                    then 0, so the channel only ever carries this class's code
+                    (review F12). "fade" ramps 0 → value → 0 and passes through
+                    every lower value on the way; use it only on a channel that
+                    carries a single class.
 
     Example: 3 glass classes share channel 1 by using distinct values:
       clink_wine_thin   → channel=1, value=85
@@ -1864,6 +1885,7 @@ class TargetCfg(BaseModel):
     role: Literal["target", "negative", "suppressor"] | None = None  # explicit role override
     channel: int = 1                       # 1-indexed DMX channel
     value: int = 255                       # DMX value 0-255 sent on trigger
+    artnet_mode: Literal["step", "fade"] = "step"  # see class docstring (review F12)
 
     @model_validator(mode="after")
     def _check_target(self) -> "TargetCfg":
@@ -2599,6 +2621,7 @@ min_dbfs = "off" # "off" or dBFS number
 enabled = false
 target_ip = ""
 universe = 0
+hold_ms = 600 # each trigger holds its [targets] value this long, then 0
 
 [mining]
 enabled = false

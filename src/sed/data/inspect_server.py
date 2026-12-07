@@ -7249,7 +7249,7 @@ def make_handler(
                 runtime = None
                 artnet = None
                 try:
-                    from sed.lighting.artnet import ArtnetController, trigger_to_target
+                    from sed.lighting.artnet import ArtnetController
                     from sed.runtime.mining import DetectionMiner
                     from sed.runtime.infer import RealtimeInference
 
@@ -7265,10 +7265,7 @@ def make_handler(
 
                     def on_trigger(ev) -> None:
                         if artnet is not None:
-                            target = trigger_to_target(runtime_cfg, ev.class_name)
-                            if target is not None:
-                                ch, value = target
-                                artnet.fire(ch, peak=value)
+                            artnet.fire_class(ev.class_name)
 
                     def on_frame(probs: dict[str, float]) -> None:
                         with inference_lock:
