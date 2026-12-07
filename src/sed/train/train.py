@@ -1108,27 +1108,61 @@ def train_project(
     # manifest/calibration/auto-test/export chain so every downstream step
     # consumes the recalibrated checkpoint. BYOL runs skip it (the linear
     # probe evaluates the raw representation).
+    #
+    # Review F5: recalibration is refused when BatchNorm was frozen (the
+    # trainable layers were fitted against the frozen statistics; re-measuring
+    # them halved test AP on the stored fine-tunes), it reads train rows only
+    # (never the held-out val rows), and the recalibrated checkpoint is kept
+    # only if the validation selection score does not drop.
     bn_recal_info = None
     if cfg.training.bn_recalibrate and cfg.training.pretraining_objective != "byol":
-        try:
-            from sed.train.bn_recalibrate import recalibrate_batchnorm
-
-            info = recalibrate_batchnorm(
-                cfg, project_id,
-                checkpoint_path=checkpoint_path,
-                dataset_dir=run_dataset,
+        if cfg.training.freeze_batchnorm:
+            log.warning(
+                "bn recalibration skipped: training.freeze_batchnorm is on, and the "
+                "trained layers depend on the frozen statistics"
             )
-            if info.get("checkpoint"):
-                checkpoint_path = Path(info["checkpoint"])
-                bn_recal_info = {
-                    "bn_layers": info["bn_layers"],
-                    "batches": info["batches"],
-                    "samples": info["samples"],
-                    "checkpoint": checkpoint_path.name,
-                }
-                log.info("bn recalibration → %s", checkpoint_path.name)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("bn recalibration failed (continuing with fit checkpoint): %s", exc)
+            bn_recal_info = {"applied": False, "skipped": "freeze_batchnorm"}
+        else:
+            try:
+                from sed.train.bn_recalibrate import (
+                    keep_recalibrated,
+                    recalibrate_batchnorm,
+                    validation_selection_score,
+                )
+
+                info = recalibrate_batchnorm(
+                    cfg, project_id,
+                    checkpoint_path=checkpoint_path,
+                    dataset_dir=run_dataset,
+                    rows=list(dm.train_ds.rows),
+                )
+                if info.get("checkpoint"):
+                    recal_path = Path(info["checkpoint"])
+                    bn_recal_info = {
+                        "bn_layers": info["bn_layers"],
+                        "batches": info["batches"],
+                        "samples": info["samples"],
+                        "checkpoint": recal_path.name,
+                        "applied": True,
+                    }
+                    if has_val and cfg.training.pretraining_objective != "byol":
+                        before = validation_selection_score(cfg, checkpoint_path, classes, dm)
+                        after = validation_selection_score(cfg, recal_path, classes, dm)
+                        bn_recal_info["val_selection_before"] = before
+                        bn_recal_info["val_selection_after"] = after
+                        if not keep_recalibrated(before, after):
+                            bn_recal_info["applied"] = False
+                            bn_recal_info["rejected"] = "validation selection score dropped"
+                            log.warning(
+                                "bn recalibration rejected: val selection %.4f -> %.4f; "
+                                "keeping the fit checkpoint", before, after,
+                            )
+                    if bn_recal_info["applied"]:
+                        checkpoint_path = recal_path
+                        log.info("bn recalibration → %s", checkpoint_path.name)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("bn recalibration failed (continuing with fit checkpoint): %s", exc)
+                bn_recal_info = {"applied": False, "error": f"{type(exc).__name__}: {exc}"}
 
     ssl_linear_probe = None
     if cfg.training.pretraining_objective == "byol":

@@ -49,7 +49,7 @@ did not help on this task.
 | depth | full | ~30 % of stages, never below two for sibling classes |
 | lr | equal backbone/head, ~3e-4 | backbone ~5e-5, head ≤ 5× backbone |
 | layer decay | 1.0 | end-to-end ratio (decay = ratio^(1/(stages−1))) |
-| BatchNorm | trains; `bn_recalibrate` on | `freeze_batchnorm` on small data; validate `bn_recalibrate` |
+| BatchNorm | trains; `bn_recalibrate` only with mixup, kept only if val selection does not drop | `freeze_batchnorm` on small data; `bn_recalibrate` is refused with frozen BN (it halved test AP on stored fine-tunes) |
 | SpecAugment freq mask | < 10 % of rows | < 10 % of rows (the partial comb is the label) |
 | mixup | 0.2–0.3 | off |
 | pitch shift | ok | off or ≤ 0.3 semitone (shifts vessel identity) |
@@ -83,6 +83,6 @@ did not help on this task.
 | near-zero recall, more epochs do nothing | cold classifier rows (`transfer_head_map`) |
 | detects clinks, cannot name the glass | fmax, band count, freq-mask width, pitch shift |
 | barely better than parent | head lr ≫ backbone lr; depth too shallow |
-| good val, poor deployed | thresholds uncalibrated; `bn_recalibrate` untested |
+| good val, poor deployed | thresholds uncalibrated; check `bn_recalibrated` in the manifest (before/after val score) |
 | fires on cutlery | no suppressor class, or its role is not `suppressor` |
 | everything shifted/flat | "Check fit" — venue outside the inherited scaling |

@@ -2231,6 +2231,10 @@ def models_bn_recalibrate_cmd(
     reexport: bool = typer.Option(
         True, "--reexport/--no-reexport",
         help="Re-export ONNX + OpenVINO from the recalibrated checkpoint (only if the run was exported)."),
+    allow_frozen_bn: bool = typer.Option(
+        False, "--allow-frozen-bn",
+        help="Run it even though the run froze BatchNorm (an explicit experiment: "
+             "recalibration halved test AP on frozen-BN fine-tunes)."),
 ) -> None:
     """Re-estimate BatchNorm running statistics for an existing run.
 
@@ -2262,9 +2266,14 @@ def models_bn_recalibrate_cmd(
     if ckpt_path.stem.endswith("_bnrecal"):
         console.print("[yellow]checkpoint is already BN-recalibrated; recalibrating from it again.[/yellow]")
 
-    info = recalibrate_batchnorm(
-        run_cfg, project, checkpoint_path=ckpt_path, num_batches=batches,
-    )
+    try:
+        info = recalibrate_batchnorm(
+            run_cfg, project, checkpoint_path=ckpt_path, num_batches=batches,
+            allow_frozen_bn=allow_frozen_bn,
+        )
+    except ValueError as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(code=1) from exc
     if not info.get("checkpoint"):
         console.print(f"[yellow]{run_cfg.model.backbone} has no BatchNorm layers — nothing to recalibrate.[/yellow]")
         return

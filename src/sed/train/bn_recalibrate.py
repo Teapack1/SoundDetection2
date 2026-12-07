@@ -10,9 +10,13 @@ in train mode (momentum=None → exact cumulative averages), then writes a new
 checkpoint alongside the original so calibration / auto-test / export can all
 consume the refreshed statistics.
 
-This deliberately overrides ``training.freeze_batchnorm``'s preserved stats:
-the point of the pass is to replace stale moments with ones measured on this
-project's data. Models without BatchNorm (pure transformers) are a no-op.
+Guards (review F5): training never calls this when ``freeze_batchnorm`` was
+on — the trainable layers were fitted against those frozen statistics, and
+re-measuring them halved test AP on the stored fine-tunes. The pass reads the
+run's train rows only (``rows``), never its held-out validation rows, and
+training keeps the recalibrated checkpoint only if
+``validation_selection_score`` does not drop. Models without BatchNorm (pure
+transformers) are a no-op.
 """
 
 from __future__ import annotations
@@ -32,6 +36,8 @@ def recalibrate_batchnorm(
     checkpoint_path: Path,
     num_batches: int | None = None,
     dataset_dir: Path | None = None,
+    rows: list[dict] | None = None,
+    allow_frozen_bn: bool = False,
 ) -> dict:
     """Refresh BN running stats on train data; write ``<stem>_bnrecal.ckpt``.
 
@@ -39,6 +45,14 @@ def recalibrate_batchnorm(
     "samples": int}``. ``checkpoint`` is None when the model has no BatchNorm
     layers (nothing to recalibrate) — callers keep using the source checkpoint.
     """
+    if cfg.training.freeze_batchnorm and not allow_frozen_bn:
+        raise ValueError(
+            "refusing BatchNorm recalibration: training.freeze_batchnorm was on, so the "
+            "trained layers were fitted against the frozen statistics. Pass "
+            "allow_frozen_bn=True (CLI: --allow-frozen-bn) to run it as an explicit experiment."
+        )
+    import csv
+
     import torch
     from torch.utils.data import DataLoader
 
@@ -85,7 +99,23 @@ def recalibrate_batchnorm(
     # Clean training inputs: train.csv rows through the eval feature path
     # (train=False → no SpecAugment), shuffled so the estimate is not biased
     # by CSV ordering (augmented rows cluster at the tail).
-    ds = SedDataset(dataset_dir / "train.csv", classes, cfg, layout=layout, train=False)
+    # `rows` (the run's live train split) keeps validation clips out of the
+    # estimate. Without it, train.csv is the whole train+val pool, so drop the
+    # rows the run's val.csv snapshot held out.
+    if rows is None and (dataset_dir / "val.csv").exists():
+        with open(dataset_dir / "val.csv", newline="", encoding="utf-8") as f:
+            held_out = {r.get("path", "") for r in csv.DictReader(f)}
+        with open(dataset_dir / "train.csv", newline="", encoding="utf-8") as f:
+            pool = list(csv.DictReader(f))
+        if held_out:
+            rows = [r for r in pool if r.get("path", "") not in held_out]
+            log.info(
+                "bn recalibration: %d of %d pool rows (val.csv rows excluded)",
+                len(rows), len(pool),
+            )
+    ds = SedDataset(
+        dataset_dir / "train.csv", classes, cfg, layout=layout, train=False, rows=rows,
+    )
     if len(ds) == 0:
         raise RuntimeError(f"bn recalibration: no readable training rows in {dataset_dir}")
     generator = torch.Generator().manual_seed(int(cfg.training.seed))
@@ -124,3 +154,49 @@ def recalibrate_batchnorm(
         "batches": seen_batches,
         "samples": seen_samples,
     }
+
+
+def keep_recalibrated(before: float | None, after: float | None) -> bool:
+    """Keep the recalibrated checkpoint unless validation says it got worse."""
+    if before is None or after is None:
+        return True
+    return after >= before
+
+
+def validation_selection_score(
+    cfg: Config,
+    checkpoint_path: Path,
+    classes: list[str],
+    datamodule,
+) -> float | None:
+    """Score a checkpoint on the run's validation split with the selection metric.
+
+    Same `val/selection_score` that picked the checkpoint, so a recalibrated
+    checkpoint is compared on the number the run was selected by.
+    """
+    import warnings
+
+    import lightning as L
+
+    from sed.train.lit_module import VAL_SELECTION_KEY, SedLitModule
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"You are using `torch.load` with `weights_only=False`.*",
+        )
+        lit = SedLitModule.load_from_checkpoint(
+            str(checkpoint_path), cfg=cfg, classes=classes, map_location="cpu"
+        )
+    trainer = L.Trainer(
+        accelerator="auto",
+        devices=1,
+        precision=cfg.training.precision,
+        logger=False,
+        enable_checkpointing=False,
+        enable_progress_bar=False,
+        enable_model_summary=False,
+    )
+    results = trainer.validate(lit, datamodule=datamodule, verbose=False)
+    value = results[0].get(VAL_SELECTION_KEY) if results else None
+    return float(value) if value is not None else None

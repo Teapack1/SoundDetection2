@@ -24482,7 +24482,7 @@ const RUN_PARAM_SPEC = [
           get: r => runCfgVal(r.config, "training.calibrate_thresholds") },
         { label: "BatchNorm recalibration", optional: true, tip: "Re-estimated BatchNorm running statistics from training batches after fitting, overriding the checkpoint's original running stats.",
           get: r => r.stats.bn_recalibrated || (runCfgVal(r.config, "training.bn_recalibrate") ? { requested: true } : null),
-          fmt: v => v.bn_layers != null ? ("yes — " + v.bn_layers + " layers, " + v.batches + " batches (" + v.samples + " samples)") : "requested (no outcome recorded)" },
+          fmt: v => v.applied === false ? ("not applied — " + (v.skipped || v.rejected || v.error || "no reason recorded")) : v.bn_layers != null ? ("yes — " + v.bn_layers + " layers, " + v.batches + " batches (" + v.samples + " samples)") : "requested (no outcome recorded)" },
         { label: "post-training rules", optional: true, tip: "Decision rules the frozen test was scored under when training finished — the same rules Batch evaluate offers, so these runs need no re-scoring to be comparable.",
           get: r => { const v = runCfgVal(r.config, "training.auto_test_rules"); return (Array.isArray(v) && v.length) ? v : null; },
           fmt: v => v.map(id => { const [k, p] = String(id).split("@"); return ruleLabelFor(k, p ? parseFloat(p) : null); }).join(" · ") },
