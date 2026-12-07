@@ -31,6 +31,9 @@ SCHEMA_VERSION = 3
 RAW_CATEGORY = "sounds"
 MINED_CATEGORY = "mined"
 DERIVED_CATEGORY = "derived"
+# Review status of runtime-mined clips nobody has listened to yet. Compose
+# never trains on them; triage in the Mined tab accepts or reclassifies them.
+PENDING_REVIEW_STATUS = "pending"
 # Large external corpora imported for model pretraining/finetuning. These live
 # under ``data_library/pretraining/<class>/`` and are deliberately *not* part of
 # CATEGORIES: they carry no per-clip sidecars and must never be walked by
@@ -815,7 +818,7 @@ class Library:
         safe = safe_label(label)
         parent8 = (parent_uuid or wav_path.stem)[:8]
         # Splits stay in their parent's category: a mined clip's channels are
-        # still mined clips (and keep feeding the auto-mined source rules).
+        # still mined clips and inherit its review status (pending until triaged).
         mined = str(meta.get("category") or "") == MINED_CATEGORY
         label_dir = self.mined_dir(label) if mined else self.raw_dir(label)
 

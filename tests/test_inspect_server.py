@@ -1881,7 +1881,8 @@ def test_frozen_test_panels_can_override_prediction_run(tmp_path, monkeypatch):
     assert panels["cheers_loud"][0]["predicted_class"] == "cheers_loud"
 
 
-def test_mined_bucket_auto_rule_can_be_dismissed_and_manual_mined_assignment_allowed(tmp_path, monkeypatch):
+def test_selection_get_adds_no_auto_mined_rule_and_manual_mined_assignment_allowed(tmp_path, monkeypatch):
+    """Review F6: no automatic `_negative` rule for mined clips; people still choose."""
     from sed import config as cfg_mod
     from sed.data import library as lib_mod
     monkeypatch.setattr(cfg_mod, "PROJECTS_DIR", tmp_path)
@@ -1909,15 +1910,10 @@ def test_mined_bucket_auto_rule_can_be_dismissed_and_manual_mined_assignment_all
     try:
         time.sleep(0.05)
         payload = _get_json(f"http://127.0.0.1:{port}/api/selection")
-        rules = payload["selection"]["assignments"]["_negative"]
-        auto_rule = next(rule for rule in rules if rule.get("auto_source") == "mined")
-
         assert wav.exists()
-        assert auto_rule["source_bucket"] == "mined"
-        assert auto_rule["split"] == "train"
-        assert auto_rule["labels"] == ["cheers_loud"]
-        assert auto_rule["session"] == "2026-06-17"
-        assert auto_rule["count"] == 1
+        for rules in payload["selection"]["assignments"].values():
+            rules = rules if isinstance(rules, list) else [rules]
+            assert not any(rule.get("auto_source") == "mined" for rule in rules)
 
         manual = _post_json(
             f"http://127.0.0.1:{port}/api/selection-rule",
@@ -1935,21 +1931,10 @@ def test_mined_bucket_auto_rule_can_be_dismissed_and_manual_mined_assignment_all
         assert manual["ok"] is True
         assert manual["added"] == 1
 
-        removed = _post_json(
-            f"http://127.0.0.1:{port}/api/selection-rule",
-            {
-                "action": "remove",
-                "class_name": "_negative",
-                "rule_id": auto_rule["id"],
-            },
-        )
-        assert removed["ok"] is True
-        assert removed["removed"] == 1
-
         refreshed = _get_json(f"http://127.0.0.1:{port}/api/selection")
-        negative_rules = refreshed["selection"]["assignments"].get("_negative", [])
-        assert not any(rule.get("auto_bucket_key") == auto_rule["auto_bucket_key"] for rule in negative_rules)
-        assert auto_rule["auto_bucket_key"] in refreshed["selection"]["auto_mined_dismissed_bucket_keys"]
+        manual_rules = refreshed["selection"]["assignments"]["cheers_loud"]
+        assert any(rule.get("source_bucket") == "mined" for rule in manual_rules)
+        assert not refreshed["selection"]["assignments"].get("_negative")
     finally:
         httpd.shutdown()
 

@@ -7590,15 +7590,18 @@ def make_handler(
 
         def _handle_selection_get(self) -> None:
             from sed.data.compose import (
-                ensure_auto_mined_negative_rules,
                 load_dataset_selection,
+                remove_auto_mined_negative_rules,
                 selection_manifest_path,
                 write_dataset_selection,
             )
             selection = load_dataset_selection(layout)
-            selection, auto_changed = ensure_auto_mined_negative_rules(
+            # Old automatic mined rules are hidden here and removed for good by
+            # the next compose; a GET does not rewrite the selection for them.
+            selection, _auto_removed = remove_auto_mined_negative_rules(
                 cfg, layout, selection, write=False
             )
+            auto_changed = False
             from sed.data.compose import ensure_class_visuals
             class_visuals, visuals_changed = ensure_class_visuals(
                 selection, list(cfg.model.classes) if cfg else []

@@ -1756,13 +1756,13 @@ def _gather_review_clips(
     try:
         from sed.data.compose import (
             _library_clips_for_class,
-            ensure_auto_mined_negative_rules,
             load_dataset_selection,
+            remove_auto_mined_negative_rules,
         )
         from sed.data.library import DERIVED_CATEGORY
 
         selection = load_dataset_selection(layout)
-        selection, _ = ensure_auto_mined_negative_rules(cfg, layout, selection, write=True)
+        selection, _ = remove_auto_mined_negative_rules(cfg, layout, selection, write=False)
         for target_class in cfg.model.classes:
             for clip in _library_clips_for_class(
                 cfg,

@@ -13,7 +13,7 @@ from pathlib import Path
 import soundfile as sf
 
 from sed.config import Config, ProjectLayout, resolve_active_model_dir
-from sed.data.library import Library, MINED_CATEGORY
+from sed.data.library import MINED_CATEGORY, PENDING_REVIEW_STATUS, Library
 from sed.runtime.infer import RuntimeDetection
 from sed.util import unique_path
 
@@ -92,7 +92,9 @@ class DetectionMiner:
             "class_name": det.class_name,
             "project_id": self.project_id,
             "density": "normal",
-            "review_status": "accepted",
+            # Review F6: a mined clip is the model's own guess. It stays out of
+            # training until a person triages it in the Mined tab.
+            "review_status": PENDING_REVIEW_STATUS,
             "uuid": clip_uuid,
             "recording_counter": counter,
             "session_id": self.session_id,
