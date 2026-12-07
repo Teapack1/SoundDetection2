@@ -44,7 +44,10 @@ IOSchedulingClass=realtime
 # watcher restarts this service when that config changes, so normal deployment
 # tuning does not require editing this unit.
 
-# Watchdog: the run loop calls sd_notify("WATCHDOG=1") every loop iteration
+# Watchdog: the run loop feeds sd_notify("WATCHDOG=1") only while its health
+# check passes (inference thread alive, loop heartbeat recent, audio blocks
+# arriving). When it fails, the process logs why and exits non-zero, and
+# Restart=always brings it back (sed.runtime.health).
 WatchdogSec=15
 NotifyAccess=main
 
@@ -53,12 +56,14 @@ StandardError=journal
 
 # Hardening. The repo lives in the user's home, so ProtectHome is read-only
 # (not yes) — the venv + code stay readable/executable, and the project tree is
-# re-opened read-write via ReadWritePaths so the runtime can write active_model,
-# calibrated runtime_settings, and mined clips.
+# re-opened read-write via ReadWritePaths so the runtime can write active_model
+# and calibrated runtime_settings (projects/) and mined clips plus the library
+# index (data_library/). The leading "-" lets the unit start on a machine that
+# has no data_library/ yet; install.sh creates it.
 ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
-ReadWritePaths=__SED_HOME__/projects /var/log/sed /var/cache/sed
+ReadWritePaths=__SED_HOME__/projects -__SED_HOME__/data_library /var/log/sed /var/cache/sed
 NoNewPrivileges=yes
 
 [Install]

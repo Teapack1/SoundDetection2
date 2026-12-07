@@ -31,9 +31,10 @@ from sed.config import (
     resolve_active_model_dir,
 )
 from sed.lighting.artnet import ArtnetController, trigger_to_target
+from sed.runtime.health import RuntimeHealth
 from sed.runtime.infer import RealtimeInference, RuntimeDetection
 from sed.runtime.manifest import resolve_runtime_artifact
-from sed.runtime.mining import DetectionMiner
+from sed.runtime.mining import BackgroundMiner, DetectionMiner
 from sed.runtime.smooth import TriggerEvent
 from sed.runtime.trigger import EventPublisher
 from sed.train.objective import probability_mode
@@ -355,17 +356,26 @@ def run(
         (flagged_mining or {c for c in active_requested if c in cfg.model.classes})
         if mining_enabled else set()
     )
-    miner = (
-        DetectionMiner(
-            cfg=cfg,
-            project_id=project_id,
-            classes=mining_classes,
-            split_channels=split_mined,
-        )
-        if mining_enabled and mining_classes else None
-    )
+    miner: BackgroundMiner | None = None
+    if mining_enabled and mining_classes:
+        # Mining is an optional extra: if the library cannot be opened for
+        # writing (e.g. a read-only path under the systemd unit), say so loudly
+        # and run detection without it rather than not running at all.
+        try:
+            miner = BackgroundMiner(DetectionMiner(
+                cfg=cfg,
+                project_id=project_id,
+                classes=mining_classes,
+                split_channels=split_mined,
+            ))
+        except OSError as exc:
+            log.error("runtime mining disabled: cannot open the library for writing: %s", exc)
+            console.print(f"[bold red]MINING DISABLED[/bold red] cannot write the library: {exc}")
+            miner = None
     if miner is not None and verbose:
-        log.info("runtime mining enabled: classes=%s dir=%s", sorted(mining_classes), miner.root)
+        log.info(
+            "runtime mining enabled: classes=%s dir=%s", sorted(mining_classes), miner.miner.root,
+        )
 
     if resolved_verbose != "none":
         for line in _startup_lines(
@@ -409,8 +419,10 @@ def run(
         state.last_probs = probs
 
     def on_detection(det: RuntimeDetection):
+        # Queued, not written here: disk I/O runs on the miner's own thread so
+        # a slow or failing write can never delay or stop detection.
         if miner is not None:
-            return miner.maybe_save(det)
+            return miner.submit(det)
         return None
 
     runtime = RealtimeInference(
@@ -443,6 +455,20 @@ def run(
     # Tell systemd we are up (Type=notify). watchdog stays True only when run
     # under systemd; otherwise sd_notify is a harmless no-op.
     watchdog = sd_notify("READY=1")
+    # The watchdog is fed only while the health check passes; on failure the
+    # loop exits non-zero so systemd restarts the service (review F1).
+    health = RuntimeHealth(runtime)
+    unhealthy: str | None = None
+
+    def _healthy() -> bool:
+        nonlocal unhealthy
+        reason = health.check()
+        if reason is None:
+            if watchdog:
+                sd_notify("WATCHDOG=1")
+            return True
+        unhealthy = reason
+        return False
 
     if verbose:
         console.print(
@@ -462,8 +488,8 @@ def run(
                     live_.update(_build_live_table(
                         state, runtime.classes, runtime.stats, active_trigger_classes,
                     ))
-                    if watchdog:
-                        sd_notify("WATCHDOG=1")
+                    if not _healthy():
+                        break
                     time.sleep(0.25)
         else:
             while not stop:
@@ -485,15 +511,21 @@ def run(
                         # Sliding mode: steady ~1 Hz frame line.
                         last_verbose = now
                         _log_verbose_frame(runtime, active_trigger_classes, console, mining_on)
-                if watchdog:
-                    sd_notify("WATCHDOG=1")
+                if not _healthy():
+                    break
     finally:
         runtime.stop()
+        if miner is not None:
+            miner.close()
         if artnet is not None:
             artnet.stop()
         publisher.close()
-        if verbose:
+        if verbose and unhealthy is None:
             log.info("shutdown clean")
+    if unhealthy is not None:
+        log.error("runtime unhealthy, exiting for a restart: %s", unhealthy)
+        console.print(f"[bold red]RUNTIME FAILED[/bold red] {unhealthy}")
+        raise SystemExit(1)
 
 
 def _active_requested_classes(cfg: Config, targets_override: list[str] | None) -> set[str]:
