@@ -53,8 +53,13 @@ def _default_grid(win_val, is_negative) -> list[float]:
     import numpy as np
 
     grid = list(_ANCHORS)
-    neg_scores = np.asarray(win_val)[np.asarray(is_negative, dtype=bool)]
+    neg_scores = np.asarray(win_val, dtype=np.float64)[np.asarray(is_negative, dtype=bool)]
+    neg_scores = neg_scores[np.isfinite(neg_scores)]       # abstaining windows never fire
     if neg_scores.size:
+        # Just above the strongest negative: the zero-false-alarm operating
+        # point must be on the curve, or a strict budget is unreachable.
+        # (+1e-6 survives the 6-decimal rounding below.)
+        grid.append(round(float(neg_scores.max()), 6) + 1e-6)
         n_q = max(0, MAX_GRID_POINTS - len(grid))
         if n_q > 0:
             qs = np.quantile(neg_scores, np.linspace(0.0, 1.0, min(n_q, neg_scores.size)))
@@ -86,13 +91,16 @@ def sweep(
     the point metrics at the same threshold agree.
 
     ``roles`` (``Config.class_roles`` output; defaults to "``_negative`` is the
-    only negative-role class, everything else is a target") decides two
-    separate sets: every ``"negative"``-role class is excluded from window
-    competition and must clear ``negative_max`` (mirroring the runtime veto
-    gate), while a clip whose *true* label is any non-``"target"`` class
-    (negative or suppressor) counts as a false-alarm opportunity — a
-    suppressor-labelled clip is never a real detection, so it must not inflate
-    "correct", matching the deployment `false_fire_rate` definition.
+    only negative-role class, everything else is a target") decides three
+    things, exactly as ``TriggerArbiter`` does:
+
+    * every ``"negative"``-role class is excluded from window competition and
+      must clear ``negative_max`` (the veto gate);
+    * every other class competes for the window, but only ``"target"`` classes
+      may fire — a suppressor that wins makes the window abstain;
+    * a clip whose *true* label is any non-``"target"`` class (negative or
+      suppressor) is a false-alarm opportunity, and recall is averaged over
+      ``"target"`` classes only.
     """
     import numpy as np
 
@@ -105,7 +113,8 @@ def sweep(
         roles = {c: ("negative" if c == "_negative" else "target") for c in classes}
     negative_idx = [i for i, c in enumerate(classes) if roles.get(c) == "negative"]
     non_target_idx = {i for i, c in enumerate(classes) if roles.get(c) != "target"}
-    target_idx = [i for i in range(len(classes)) if i not in negative_idx]
+    competing_idx = [i for i in range(len(classes)) if i not in negative_idx]
+    target_idx = [i for i in competing_idx if roles.get(classes[i], "target") == "target"]
     if not target_idx:
         return {"points": [], "n_negatives": 0, "n_targets": 0, "classes": []}
 
@@ -116,30 +125,32 @@ def sweep(
     n_neg = int(is_negative.sum())
     n_pos = int((~is_negative).sum())
 
-    tgt = probs[:, target_idx]
-    order = np.argsort(-tgt, axis=1)
+    competing = probs[:, competing_idx]
+    order = np.argsort(-competing, axis=1)
     win_col = order[:, 0]
-    win_val = np.take_along_axis(tgt, win_col[:, None], axis=1)[:, 0]
+    win_val = np.take_along_axis(competing, win_col[:, None], axis=1)[:, 0]
+    winner_class_idx = np.asarray(competing_idx)[win_col]
     # Gates that do not depend on the swept threshold, applied once.
-    base_ok = np.ones(len(probs), bool)
+    base_ok = np.isin(winner_class_idx, target_idx)       # a suppressor won → abstain
     if negative_idx:
         base_ok &= (probs[:, negative_idx] <= negative_max).all(axis=1)
-    # With a single target class there is no runner-up, and the live decision
+    # With a single competing class there is no runner-up, and the live decision
     # skips the margin gate entirely — comparing the winner against a phantom
     # 0.0 would silently re-impose it as a second confidence threshold.
-    if tgt.shape[1] > 1 and margin > 0:
-        run_val = np.take_along_axis(tgt, order[:, 1][:, None], axis=1)[:, 0]
+    if competing.shape[1] > 1 and margin > 0:
+        run_val = np.take_along_axis(competing, order[:, 1][:, None], axis=1)[:, 0]
         base_ok &= (win_val - run_val) >= margin
 
-    winner_class_idx = np.asarray(target_idx)[win_col]
     target_names = [classes[i] for i in target_idx]
     class_support = {
         classes[i]: int((true_idx == i).sum()) for i in target_idx
     }
+    # The score a window would fire at; abstaining windows never fire.
+    fire_score = np.where(base_ok, win_val, -np.inf)
 
     points = []
-    for thr in (grid if grid is not None else _default_grid(win_val, is_negative)):
-        fires = base_ok & (win_val >= thr)
+    for thr in (grid if grid is not None else _default_grid(fire_score, is_negative)):
+        fires = fire_score >= thr
         correct = fires & ~is_negative & (winner_class_idx == true_idx)
         false_fires = int((fires & is_negative).sum())
         per_class = {}
@@ -248,3 +259,33 @@ def band_pauc(
         dx = math.log10(grid[i]) - math.log10(grid[i - 1])
         total += 0.5 * (envelope[i] + envelope[i - 1]) * dx
     return total / (math.log10(hi) - math.log10(lo))
+
+
+def resolvable_band(n_negatives: int) -> tuple[float, float]:
+    """The part of the product band a corpus of ``n_negatives`` can measure.
+
+    One false fire on ``n`` clips is ``1000 / n`` per 1000: below that the curve
+    is a single zero-false-alarm point decided by the strongest negative, which
+    is noise rather than signal on a few hundred validation clips. The band is
+    therefore floored at one false fire and kept at least a decade wide.
+    """
+    if n_negatives <= 0:
+        return BAND_LO_PER_1000, BAND_HI_PER_1000
+    lo = max(BAND_LO_PER_1000, 1000.0 / float(n_negatives))
+    return lo, max(BAND_HI_PER_1000, 10.0 * lo)
+
+
+def selection_score(curve: dict) -> float | None:
+    """Band-pAUC over the band this curve's negatives can resolve.
+
+    The model-selection metric: macro recall over the firing classes (a fire
+    of the wrong class is a miss, so every class has to be detected *and*
+    named) integrated against false fires per 1000 non-target clips (negatives
+    and suppressor-labelled near-misses). None when the curve has no negatives
+    or no target clips to score.
+    """
+    n_negatives = int(curve.get("n_negatives") or 0)
+    if n_negatives <= 0 or not int(curve.get("n_targets") or 0):
+        return None
+    lo, hi = resolvable_band(n_negatives)
+    return band_pauc(curve, lo=lo, hi=hi)

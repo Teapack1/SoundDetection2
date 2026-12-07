@@ -254,8 +254,9 @@ def false_per_1000_negatives(per_class: dict | None) -> float | None:
     The same count as `false_fire_rate`, expressed as a rate. Precision, F1 and
     AP all shift when a test set's negative:positive balance changes, so they
     only compare within one test set. A per-negative rate does not — it is the
-    clip-tier sibling of false-alarms-per-1000-onsets and of FP/hour, and it is
-    what should be compared across differently-balanced frozen tests.
+    system's one false-alarm unit (the runtime scores one window per onset, so
+    per 1000 clips is per 1000 scored windows), and it is what should be
+    compared across differently-balanced frozen tests.
     """
     rate = false_fire_rate(per_class)
     return None if rate is None else rate * 1000.0

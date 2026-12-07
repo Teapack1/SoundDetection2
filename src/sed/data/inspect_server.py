@@ -1039,9 +1039,9 @@ def _preview_train_val_split(layout: ProjectLayout, cfg: Config) -> dict:
     from sed.data.splits import split_pool_rows_detailed
     with open(path, "r", encoding="utf-8") as f:
         rows = list(_csv.DictReader(f))
-    val_fraction = float(getattr(cfg.dataset, "val_fraction", 0.15) or 0.15)
+    val_fraction = float(cfg.dataset.val_fraction)
     train_rows, val_rows, diagnostics = split_pool_rows_detailed(
-        rows, val_frac=val_fraction, seed=cfg.training.seed,
+        rows, val_frac=val_fraction, seed=cfg.dataset.split_seed,
     )
     row_classes = sorted({
         str(row.get("class_name") or "") for row in rows
@@ -4211,7 +4211,7 @@ def make_handler(
             self._send_json(payload)
 
         def _handle_library_negatives_count(self) -> None:
-            """Clip counts behind the FP/h-calibration NEG source dropdown.
+            """Clip counts behind the FP/1000-calibration NEG source dropdown.
 
             venue = this project's `_negative` train clips (dataset snapshot);
             library = every WAV under the shared library sounds tree (cached
@@ -5400,7 +5400,7 @@ def make_handler(
                 return
 
             description = str(body.get("description") or "").strip()
-            # FP/h calibration lives in config.toml ([training] calibrate_after)
+            # FP/1000 calibration lives in config.toml ([training] calibrate_after)
             # and is executed by `sed train` itself, so the CLI and this panel
             # produce identical bundles and the checkbox survives a page reload.
             max_epochs = int(effective_cfg.training.epochs)
@@ -5564,7 +5564,7 @@ def make_handler(
                                     append(f"[inspect] partial bundle cleanup failed: {exc}")
                         return "cancelled", ""
                     if rc == 0:
-                        # The FP/h sweep runs inside `sed train` now (train.py,
+                        # The FP/1000 sweep runs inside `sed train` now (train.py,
                         # from [training] calibrate_after), so a CLI run gets it
                         # too and it lands before the frozen-test scoring rather
                         # than after. Running it again here would sweep a second
@@ -5574,14 +5574,13 @@ def make_handler(
                     return "error", f"training exited with code {rc}"
 
                 def set_seed(seed: int) -> None:
-                    """Point the project at one replicate's seed and re-fit for it.
+                    """Point the project at one replicate's training seed.
 
-                    The seed selects the train/val split, so dataset-fitted
-                    feature scaling has to be re-measured on the rows that split
-                    actually leaves in train — the launch gate in train.py
-                    rejects statistics whose split seed disagrees. Refitting per
-                    replicate is what makes each one internally consistent
-                    rather than sharing one replicate's normalization.
+                    The train/val split is seeded by dataset.split_seed, not
+                    by this seed, so every replicate trains and validates on
+                    the same split and shares one feature-scaling fit; the
+                    refresh below is a no-op unless the statistics are stale
+                    for another reason.
                     """
                     update_config_toml_values(layout.config_toml, {"training": {"seed": int(seed)}})
                     seed_cfg = load_config(project_id)
@@ -5747,8 +5746,10 @@ def make_handler(
                     "val_f1": tr.get("best_val_f1_macro_targets"),
                     "val_ap": tr.get("best_val_ap_macro_targets"),
                     "val_accuracy": tr.get("best_val_accuracy"),
-                    # The val twins of the frozen-test false-fire columns, at the
-                    # same fixed 0.9 gate that drives checkpoint selection.
+                    # The score that selected the checkpoint and stopped training.
+                    "val_selection_score": tr.get("selected_val_selection_score"),
+                    # The val twins of the frozen-test false-fire columns, at a
+                    # fixed 0.9 gate (diagnostic only).
                     "val_recall_at_0_9": tr.get("selected_val_recall_macro_targets_at_0_9"),
                     "val_fp_per_1k_at_0_9": tr.get(
                         "selected_val_positive_triggers_per_1000_negatives_at_0_9"),
@@ -5761,7 +5762,7 @@ def make_handler(
                     "calibration_mode": str(calibration.get("mode") or ""),
                     "calibration_target_precision": calibration.get("target_precision"),
                     # False-alarm budget calibration (sed.runtime.calibrate) —
-                    # the peak per-class FP/h the sweep left, if it was run.
+                    # the peak per-class FP/1000 the sweep left, if it was run.
                     "calibration_max_per_1000": calibration.get("max_per_1000"),
                     "calibration_system_per_1000": calibration.get("system_per_1000"),
                     "calibration_target_per_1000": calibration.get("target_per_1000"),

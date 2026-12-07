@@ -165,6 +165,10 @@ def feature_channels(features) -> int:
     """Model-input channel count for a FeaturesCfg: 3 for a colormap image, else 1."""
     return 3 if str(getattr(features, "colormap", "none")).lower() != "none" else 1
 
+# librosa.pcen is tuned for int32-range audio: amplitude x 2**31, i.e. power
+# x 2**62 (see _apply_pcen).
+PCEN_POWER_SCALE: float = float(2 ** 62)
+
 # Default librosa.pcen parameters; overridable per FeaturesCfg.
 PCEN_DEFAULTS: dict = {
     "time_constant": 0.4,
@@ -1535,14 +1539,20 @@ def _apply_pcen(
     hop_length: int,
     params: dict | None = None,
 ) -> np.ndarray:
-    """Per-Channel Energy Normalization (librosa.pcen) over a power spectrogram."""
+    """Per-Channel Energy Normalization (librosa.pcen) over a power spectrogram.
+
+    librosa's PCEN constants (``eps``, ``bias``, ``gain``) assume a spectrogram
+    of int32-scaled audio. Fed float audio in [-1, 1], quiet bands sit below
+    ``eps`` and the adaptive gain switches off exactly where quiet glass
+    partials live, so the power is rescaled to that range first.
+    """
     import librosa
 
     p = dict(PCEN_DEFAULTS)
     if params:
         p.update({k: params[k] for k in PCEN_DEFAULTS if k in params})
     return librosa.pcen(
-        np.asarray(power, dtype=np.float32),
+        np.asarray(power, dtype=np.float64) * PCEN_POWER_SCALE,
         sr=sample_rate,
         hop_length=hop_length,
         gain=float(p["gain"]),

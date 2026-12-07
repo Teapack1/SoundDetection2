@@ -86,10 +86,15 @@ def test_a_strict_threshold_meets_any_budget_by_firing_nothing():
     assert point["false_per_1000"] == pytest.approx(0.0)
 
 
-def test_recall_at_budget_is_none_when_even_the_strictest_sweep_overshoots():
-    # Negatives above the top of the sweep grid: every point fires all of them.
+def test_the_sweep_always_contains_the_zero_false_alarm_point():
+    # Negatives hotter than every fixed anchor: the grid still includes a
+    # threshold just above the strongest negative, so a strict budget is met
+    # honestly — by firing nothing — instead of being unreachable.
     probs, targets = _corpus([0.99] * 10, [0.999] * 100)
-    assert recall_at_budget(_sweep(probs, targets), 1.0) is None
+    point = recall_at_budget(_sweep(probs, targets), 1.0)
+    assert point is not None
+    assert point["false_per_1000"] == pytest.approx(0.0)
+    assert point["recall"] == pytest.approx(0.0)
 
 
 def test_band_pauc_separates_models_that_share_a_peak_recall():

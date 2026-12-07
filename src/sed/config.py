@@ -1050,10 +1050,15 @@ class DatasetCfg(BaseModel):
     external_positives_pool: str = "data_library/sounds"
     external_negatives_pool: str = "data_library/sounds"
     # Fraction of each class held out for validation (session-grouped,
-    # leakage-free). Applies to every project, clip/frame alike. Not a
+    # leakage-free). 0 trains on everything with no validation. Not a
     # compose-time artifact: the training pipeline carves val out of
-    # train.csv live, at train start, seeded by [training] seed.
+    # train.csv live, at train start, seeded by `split_seed`.
     val_fraction: float = Field(default=0.15, ge=0.0, lt=0.9)
+    # Seed of the train/val split — independent of [training] seed, so seed
+    # replicates vary initialisation and data order on the SAME validation set
+    # (and share one fitted feature-scaling fit). Change it to measure split
+    # variance on purpose.
+    split_seed: int = 42
     # Optional split-derived frozen test. Compose carves a deterministic,
     # session-grouped slice from the training pool, persists it under
     # dataset/frozen_test_split.json, and reuses it so the same held-out clips
@@ -1197,8 +1202,13 @@ class TrainingCfg(BaseModel):
     # (1.0 = uniform lr_backbone, as before; <1.0 gives earlier stages a lower LR).
     lr_layer_decay: float = 1.0
     loss: str = "bce_logits"
-    focal_gamma_pos: float = 1.0
-    focal_gamma_neg: float = 2.0
+    # Asymmetric loss (loss = "asymmetric_focal"): focusing exponent on positive
+    # targets, on negative targets, and the probability shift that discards
+    # very easy negatives (Ridnik et al., 2021). Applies per target polarity —
+    # every class has positives and negatives.
+    focal_gamma_pos: float = 0.0
+    focal_gamma_neg: float = 4.0
+    focal_clip: float = 0.05
     # SpecAugment-style masking on training spectrograms only. Off by default;
     # enable after a clean baseline when extra invariance is useful. Frequency
     # masks apply to feature rows (mel bands or linear-frequency bins).
@@ -1232,8 +1242,7 @@ class TrainingCfg(BaseModel):
     #
     # Per 1000 clips, not per hour: negatives are captured as onset-triggered
     # batches while the room is busy, so "clips" is the denominator the material
-    # actually supports. Hours are unknown — nothing records how long the batch
-    # was drawn from. `calibrate_fph` is accepted as a legacy alias.
+    # actually supports. The system has no per-hour false-alarm metric.
     calibrate_after: bool = False
     calibrate_per_1000: float = 1.0
     calibrate_negsrc: str = "venue"
@@ -1275,24 +1284,6 @@ class TrainingCfg(BaseModel):
         if "int8_max_f1_regression" in values and "int8_max_regression" not in values:
             values["int8_max_regression"] = values["int8_max_f1_regression"]
         values.pop("int8_max_f1_regression", None)
-        return values
-
-    @model_validator(mode="before")
-    @classmethod
-    def _migrate_calibrate_budget(cls, data: Any) -> Any:
-        """Accept the old per-hour budget key.
-
-        The unit changed (per hour -> per 1000 clips) when calibration moved to
-        recorded clip batches, whose denominator is clips. The numeric value
-        carries over unchanged: both express "how many false fires I tolerate",
-        and every project on disk set it to a small integer.
-        """
-        if not isinstance(data, dict):
-            return data
-        values = dict(data)
-        if "calibrate_fph" in values and "calibrate_per_1000" not in values:
-            values["calibrate_per_1000"] = values["calibrate_fph"]
-        values.pop("calibrate_fph", None)
         return values
 
     @model_validator(mode="before")
@@ -1352,6 +1343,10 @@ class TrainingCfg(BaseModel):
                 "training.loss must be one of: cross_entropy, categorical_crossentropy, "
                 "asymmetric_focal, bce_logits"
             )
+        if self.focal_gamma_pos < 0 or self.focal_gamma_neg < 0:
+            raise ValueError("training.focal_gamma_pos/neg must be >= 0")
+        if not 0.0 <= self.focal_clip < 1.0:
+            raise ValueError("training.focal_clip must be in [0, 1)")
         if self.batch_size <= 0 or self.epochs <= 0:
             raise ValueError("training batch_size and epochs must be positive")
         if self.accumulate_grad_batches <= 0:
@@ -1720,6 +1715,9 @@ class MiningCfg(BaseModel):
     """
     enabled: bool = False
     output_dir: str = "mined"
+    # Split each multichannel mined clip into per-channel mono clips right
+    # after saving, so training uses the microphone that actually fired.
+    split_channels: bool = True
     per_class_min_confidence: dict[str, float] = Field(default_factory=dict)
     # Per-class cooldown between mined "threshold" clips. Without it the miner
     # saves a clip on every hop a class stays above threshold (e.g. ~1.4/s at

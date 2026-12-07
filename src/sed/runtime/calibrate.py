@@ -7,14 +7,13 @@ The procedure:
      false-alarm budget, expressed as **false fires per 1000 clips**.
   4. Write the calibrated thresholds into runtime_settings.json.
 
-Why per 1000 clips and not per hour
------------------------------------
+Why per 1000 clips
+------------------
 The material is recorded the way the venue is worked: onset-triggered batches
 captured while the room is busy, not continuous audio. Each clip is therefore
 *already* a gate survivor — the window production would have scored — so the
-observable denominator is "clips", not "hours". "1 false fire in 1000 samples"
-is a number this corpus can actually support; FP/hour is not, because nothing
-here records how many hours those clips were drawn from.
+observable denominator is clips. False fires per 1000 clips is the system's
+only false-alarm unit.
 
 That also means the onset detector must NOT be re-run here. It needs about a
 second of audio to establish its adaptive baseline, so re-detecting on a 1 s
@@ -121,7 +120,7 @@ def calibrate(
 
     # Resolve the runnable artifact (heavy imports deferred — keeps pure
     # helpers testable in environments without the runtime, e.g. CI sandboxes).
-    # Any engine works: OpenVINO IR, ONNX, or the raw checkpoint, so FP/h
+    # Any engine works: OpenVINO IR, ONNX, or the raw checkpoint, so FP/1000
     # calibration is available even for never-exported runs.
     from sed.runtime.backends import build_inference_backend
     model_dir = (layout.model_dir(model_id) if model_id

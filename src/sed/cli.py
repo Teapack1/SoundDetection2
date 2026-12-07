@@ -11,7 +11,7 @@ Subcommand groups:
     dataset     compose / inspect / augment train/val/test splits
     train       fine-tune the model (auto-tests + exports OpenVINO)
     models      list / compare / select / show / delete trained models
-    calibrate   sweep thresholds against negative/background clips to hit a target FP/h
+    calibrate   sweep thresholds against negative/background clips to hit a false-fire budget per 1000 clips
     evaluate    score a model against the frozen test set; add/list test clips
     inference   start the 24/7 inference loop
 """
@@ -1254,7 +1254,7 @@ def library_split_channels(
     select each microphone separately.
     """
     _setup_logging()
-    from sed.data.library import RAW_CATEGORY, Library
+    from sed.data.library import MINED_CATEGORY, RAW_CATEGORY, Library
 
     if sum(bool(x) for x in (uuid, label, all_clips)) != 1:
         raise typer.BadParameter("Pass exactly one of --uuid, --class, or --all.")
@@ -1264,7 +1264,7 @@ def library_split_channels(
 
     def _is_multichannel_original(c) -> bool:
         return (
-            c.category == RAW_CATEGORY
+            c.category in (RAW_CATEGORY, MINED_CATEGORY)
             and c.clip_kind != "channel_split"
             and int(c.channels or 1) > 1
         )
@@ -2829,7 +2829,7 @@ def evaluate_list_cmd(project: str = typer.Option(..., help="Project ID.")) -> N
 def calibrate_cmd(
     project: str = typer.Option(...),
     target_per_1000: float = typer.Option(
-        1.0, "--target-per-1000", "--target-fp-per-hour",
+        1.0, "--target-per-1000",
         help="Tolerated false fires per 1000 negative clips."),
     negative_dir: Optional[Path] = typer.Option(None,
                   help="Override path; defaults to library clips assigned to _negative."),
@@ -2888,6 +2888,11 @@ def inference_cmd(
         help="Save detected clips to data_library/mined/<class>/ as mined library "
              "buckets. Mines the classes with mine=true in targets (else the "
              "active targets); turns mining on regardless of mining.enabled."),
+    no_split: bool = typer.Option(
+        False, "--no-split",
+        help="Keep mined multichannel clips unsplit. By default ([mining] "
+             "split_channels) each is split into per-channel mono clips right "
+             "after saving, so training uses the microphone that fired."),
 ) -> None:
     """Start the 24/7 inference loop."""
     from sed.runtime.run import _parse_target_csv, run as runtime_run
@@ -2899,6 +2904,7 @@ def inference_cmd(
         verbose_level=verbose,
         min_dbfs=min_dbfs,
         mine_detections=True if mine_detections else None,
+        split_mined=False if no_split else None,
         device=device,
     )
 
@@ -3226,7 +3232,8 @@ def evaluate_onset_gate_cmd(
 
     With onset gating on, the detector decides what the model ever sees, so its
     behaviour bounds the whole system: a clink it drops is unrecoverable, and
-    onsets/hour is what converts a per-onset false-alarm rate into FP/hour.
+    onsets/minute is how many windows (false-alarm opportunities) it hands the
+    model.
     """
     _setup_logging()
     from sed.runtime.onset_scan import aggregate, flux_histogram, scan_files
@@ -3262,7 +3269,7 @@ def evaluate_onset_gate_cmd(
     summary.add_row("audio duration", f"{agg['duration_s']:.1f} s ({hours:.2f} h)")
     summary.add_row("raw onsets (all mics)", str(agg["raw_onsets"]))
     summary.add_row("merged onsets (scored)", str(agg["merged_onsets"]))
-    summary.add_row("[bold]onsets / hour[/bold]", f"[bold]{agg['onsets_per_hour']:.1f}[/bold]")
+    summary.add_row("[bold]onsets / minute[/bold]", f"[bold]{agg['onsets_per_minute']:.1f}[/bold]")
     summary.add_row("merge collapse ratio", f"{agg['merge_ratio']:.2f}×")
     if agg["median_interval_s"] is not None:
         summary.add_row("median onset interval", f"{agg['median_interval_s'] * 1000:.0f} ms")
@@ -3299,13 +3306,13 @@ def evaluate_onset_gate_cmd(
             table.add_row(
                 Path(r.path).name, f"{r.duration_s:.1f}",
                 str(r.raw_onset_count), str(r.merged_onset_count),
-                f"{r.onsets_per_hour:.1f}",
+                f"{r.onsets_per_minute:.1f}",
             )
         console.print(table)
 
     console.print(
-        "\n[dim]onsets/hour is the denominator that turns false-alarms-per-1000-onsets "
-        "into FP/hour. Scan continuous venue audio for a deployment-valid figure — "
+        "\n[dim]onsets/minute is how many windows the model scores; a false-fire "
+        "budget per 1000 clips applies to each of them. Scan continuous venue audio — "
         "onset-triggered clips are already gate survivors and will overstate it.[/dim]"
     )
 

@@ -152,7 +152,7 @@ class RealtimeInference:
         # across mics. So "any mic detects → trigger" is enforced naturally.
         # Per-class thresholds come from [targets].<cls>.threshold, falling back to
         # legacy [thresholds] then inference.default_threshold (Config helper).
-        # Built through the shared factory so offline replay and FP/h
+        # Built through the shared factory so offline replay and FP/1000
         # calibration decide exactly as production does — including the
         # onset-gating override that switches temporal consensus off.
         self.arbiter = _build_arbiter(

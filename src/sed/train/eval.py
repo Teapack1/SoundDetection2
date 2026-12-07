@@ -657,7 +657,7 @@ def _overlay_runtime_settings(
         if mode in CALIBRATION_MODES:
             source = "val_calibrated"
         elif mode == "fp_budget":
-            # An FP/hour sweep against background audio — a real calibration, so
+            # An FP/1000 sweep against background clips — a real calibration, so
             # it must not read as "somebody hand-edited the file".
             source = "fp_calibrated"
         else:

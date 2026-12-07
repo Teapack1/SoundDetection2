@@ -50,7 +50,7 @@ uv run sed dataset inspect --project <id> --serve   # dataset / training (port 8
 | [SETUP.md](SETUP.md) | **Install and provision** a machine: workstation, edge PC, or network. Start here once per machine. |
 | [WORKFLOW.md](WORKFLOW.md) | **Run the system** end to end: create a project, record, train, calibrate, deploy, and run. Day-to-day usage. |
 | [DESIGN.md](DESIGN.md) | **Understand the architecture** and dataset-recording best practices. Read this to understand why and to capture good data. |
-| [docs/pretraining_guide.md](docs/pretraining_guide.md) | **Design stage one**: the class space, audio feature, normalization and architecture the shared-corpus encoder is built with — and that every venue run inherits. |
-| [docs/finetuning_guide.md](docs/finetuning_guide.md) | **Design stage two**: adapting that encoder to one venue's glassware, and diagnosing a fine-tune that underperforms. |
+| [docs/training_guide.md](docs/training_guide.md) | **Training design choices**: class roles, features, normalization, transfer, checkpoint selection. |
+| [docs/proposals.md](docs/proposals.md) | **Open problems** and proposed implementations. |
 
 **Requirements:** Python 3.11 or 3.12, **`uv`**, a Linux or Windows workstation, and a Linux edge PC.

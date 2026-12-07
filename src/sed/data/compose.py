@@ -1594,6 +1594,43 @@ def _clip_text_matches_rule(clip: LibraryClip, rule: dict) -> bool:
     return True
 
 
+
+def _split_family(lib: Library) -> dict[str, LibraryClip]:
+    """Multichannel originals that have per-channel splits, keyed by uuid."""
+    clips = lib.all_clips()
+    parents_with_splits = {
+        c.parent_uuid for c in clips if c.clip_kind == "channel_split" and c.parent_uuid
+    }
+    return {
+        c.uuid: c for c in clips
+        if c.clip_kind == "multichannel" and c.uuid and c.uuid in parents_with_splits
+    }
+
+
+def _default_channel_choice(clip: LibraryClip, split_parents: dict[str, LibraryClip]) -> bool:
+    """Whether a rule without an explicit ``clip_kind`` takes this clip.
+
+    The model is mono, so a multichannel recording trains through its
+    per-channel splits: the original is only an archive once it has been split
+    (``--split`` while recording, or automatically for mined clips). A split
+    channel is taken when that microphone triggered the recording, or when the
+    recording carries no trigger information (continuous / manual capture) —
+    an off-axis microphone that did not fire may not contain the event at all.
+    """
+    if clip.clip_kind == "multichannel":
+        return clip.uuid not in split_parents
+    if clip.clip_kind != "channel_split":
+        return True
+    parent = split_parents.get(clip.parent_uuid or "")
+    triggered = set(int(ch) for ch in (parent.triggered_channels if parent else []) or [])
+    if not triggered:
+        return True
+    own = list(clip.recorded_channels or [])
+    if not own and clip.microphone is not None:
+        own = [int(clip.microphone)]
+    return bool(own) and int(own[0]) in triggered
+
+
 def _clip_bucket_session_value(clip: LibraryClip) -> str:
     return clip.session_id or (clip.recorded_at[:10] if clip.recorded_at else "")
 
@@ -1683,6 +1720,7 @@ def ensure_auto_mined_negative_rules(
         return selection, False
 
     lib = Library()
+    split_parents = _split_family(lib)
     buckets: dict[str, list[LibraryClip]] = {}
     for clip in lib.query(
         category=MINED_CATEGORY,
@@ -1690,6 +1728,10 @@ def ensure_auto_mined_negative_rules(
         split="train",
         review_status="accepted",
     ):
+        # A mined multichannel clip trains through the split channel of the
+        # microphone that fired, not through its archive original.
+        if not _default_channel_choice(clip, split_parents):
+            continue
         key = _auto_mined_bucket_key(clip)
         buckets.setdefault(key, []).append(clip)
 
@@ -1836,6 +1878,7 @@ def _library_clips_for_class(
     selected_clip_refs = _selection_clip_refs(selection, class_name)
     out: list[SourceClip] = []
     seen: set[str] = set()
+    split_parents: dict[str, LibraryClip] | None = None
 
     if selected_clip_refs:
         categories = [RAW_CATEGORY, MINED_CATEGORY]
@@ -1898,13 +1941,11 @@ def _library_clips_for_class(
             if labels != [None] and clip.label not in labels:
                 continue
             if clip_kind is None:
-                # Per-channel splits are opt-in: a rule must explicitly request
-                # clip_kind=channel_split to include them, otherwise the mono
-                # split would double-count with the original. The explicit
-                # mono audio filter is the exception: it means every stored
-                # one-channel clip, including channel_split provenance.
-                mic_filter = str(rule.get("mic_filter") or "").strip().lower()
-                if clip.clip_kind == "channel_split" and mic_filter not in {"mono", "one", "one-channel", "one_channel"}:
+                # Split channels replace their multichannel original, so the
+                # two never double-count (see _default_channel_choice).
+                if split_parents is None:
+                    split_parents = _split_family(lib)
+                if not _default_channel_choice(clip, split_parents):
                     continue
             elif clip.clip_kind != clip_kind:
                 continue
@@ -2469,7 +2510,7 @@ def compose_dataset(
     """Build train.csv (the full train+val pool) / test.csv from data_library.
 
     Val is not composed here — sed.data.splits.split_pool_rows carves it out
-    of train.csv live, at train time, seeded by cfg.training.seed.
+    of train.csv live, at train time, seeded by cfg.dataset.split_seed.
 
     ``build_split_test`` gates the split-derived frozen test carve (see
     ``_resolve_split_frozen_test``): routine composition (the default) only
@@ -2667,7 +2708,7 @@ def compose_dataset(
 
     # No train/val split here: train.csv is the whole non-test pool. Val is
     # carved out live at train time (see sed.data.splits.split_pool_rows),
-    # seeded by cfg.training.seed — an ordinary, on-the-fly training-pipeline
+    # seeded by cfg.dataset.split_seed — an ordinary, on-the-fly training-pipeline
     # split, recomputed every run instead of pinned to compose time.
     train = pool_clips
     test = list(frozen_test_clips)
@@ -2675,8 +2716,8 @@ def compose_dataset(
     _preview_train, _preview_val, split_diagnostics = split_train_val_detailed(
         [c for c in train if c.origin not in derived_origins],
         [c for c in train if c.origin in derived_origins],
-        val_frac=float(getattr(cfg.dataset, "val_fraction", 0.15) or 0.15),
-        seed=int(getattr(cfg.training, "seed", 42) or 42),
+        val_frac=float(cfg.dataset.val_fraction),
+        seed=int(cfg.dataset.split_seed),
     )
     if has_frozen_test:
         log.info("  test: frozen clips — %d clips", len(test))

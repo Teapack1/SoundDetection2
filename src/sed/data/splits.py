@@ -14,7 +14,7 @@ selection and early stopping.
 Unlike the frozen test set, val is not a project-level artifact: dataset
 composition writes the whole train+val pool to ``train.csv`` (see
 sed.data.compose), and ``split_pool_rows`` below re-derives train/val from it
-at train time, seeded by ``cfg.training.seed`` — an ordinary, on-the-fly
+at train time, seeded by ``cfg.dataset.split_seed`` — an ordinary, on-the-fly
 train/val split like any other training pipeline, recomputed every run
 instead of being pinned to whatever the dataset looked like at compose time.
 
@@ -100,6 +100,97 @@ def split_bucket_key(obj) -> str:
     return "_unknown"
 
 
+# Corpus folders whose label or session component starts with "_" hold the
+# legacy soundDetection *augmentations* (noise mixes) of the un-prefixed raw
+# folder: ``_cheers/_champaigne-19-PNY-299/champ_aug_01_*`` mixes
+# ``cheers/champaigne-19-PNY-299``. ("-" folders are raw runtime captures.)
+_LEGACY_AUG_PREFIX = "_"
+LEGACY_LINK_PREFIX = "legacy:"
+LEGACY_UNLINKED_PREFIX = "legacy-unlinked:"
+
+
+def legacy_corpus_parts(path: str) -> tuple[bool, str, str] | None:
+    """``(is_augmented, canonical_session, canonical_label)`` for a corpus clip.
+
+    ``canonical_session`` is ``"<label>/<first session folder>"`` with the
+    augmentation prefix stripped, so an augmented clip and the raw recording
+    session it was mixed from share it. None for clips outside the corpus.
+    """
+    from sed import config as config_mod
+    from sed.data.library import PRETRAIN_CATEGORY
+
+    raw = str(path or "")
+    if not raw:
+        return None
+    root = (config_mod.LIBRARY_DIR / PRETRAIN_CATEGORY).as_posix().rstrip("/") + "/"
+    posix = Path(raw).as_posix()
+    if posix.startswith(root):
+        rel = posix[len(root):]
+    elif posix.startswith(PRETRAIN_CATEGORY + "/"):
+        rel = posix[len(PRETRAIN_CATEGORY) + 1:]
+    else:
+        return None
+    parts = [part for part in rel.split("/") if part]
+    if len(parts) < 2:
+        return None
+    label, sessions = parts[0], parts[1:-1]
+    first = sessions[0] if sessions else label
+    augmented = label.startswith(_LEGACY_AUG_PREFIX) or any(
+        part.startswith(_LEGACY_AUG_PREFIX) for part in sessions
+    )
+    canon_label = label.lstrip(_LEGACY_AUG_PREFIX)
+    return augmented, f"{canon_label}/{first.lstrip(_LEGACY_AUG_PREFIX)}", canon_label
+
+
+@dataclass
+class _LegacyLinks:
+    """How legacy-augmented corpus clips relate to the raw clips in a pool."""
+
+    pins: dict[str, str]        # raw path -> pinned group (whole session)
+    derived: dict[str, str]     # augmented path -> source group it was mixed from
+
+    def group_key(self, clip) -> str:
+        return self.pins.get(_clip_path(clip)) or split_group_key(clip)
+
+
+def _legacy_links(raw_clips: Sequence) -> _LegacyLinks:
+    """Treat legacy augmented corpus clips as derived variants of their raw session.
+
+    * An augmented clip whose raw session is in the pool becomes a derived
+      variant of it, and that raw session is pinned as ONE split group: the
+      augmentations cannot be traced to individual raw clips, so the whole
+      session goes to one side and its augmentations follow (never into val,
+      and out of train when the session is held out).
+    * An augmented clip whose session is unknown but whose raw label is in the
+      pool (flat ``_cheers/`` mixes) is a derived variant of an untraceable
+      source: train only, never val.
+    * Augmented clips with no raw counterpart at all are the only versions of
+      that sound and stay ordinary raw clips.
+    """
+    parsed = {}
+    for clip in raw_clips:
+        info = legacy_corpus_parts(_clip_path(clip))
+        if info is not None:
+            parsed[_clip_path(clip)] = info
+    raw_sessions = {sess for aug, sess, _lab in parsed.values() if not aug}
+    raw_labels = {lab for aug, _sess, lab in parsed.values() if not aug}
+    pins: dict[str, str] = {}
+    derived: dict[str, str] = {}
+    linked_sessions: set[str] = set()
+    for path, (aug, sess, lab) in parsed.items():
+        if not aug:
+            continue
+        if sess in raw_sessions:
+            derived[path] = LEGACY_LINK_PREFIX + sess
+            linked_sessions.add(sess)
+        elif lab in raw_labels:
+            derived[path] = LEGACY_UNLINKED_PREFIX + lab
+    for path, (aug, sess, _lab) in parsed.items():
+        if not aug and sess in linked_sessions:
+            pins[path] = LEGACY_LINK_PREFIX + sess
+    return _LegacyLinks(pins=pins, derived=derived)
+
+
 @dataclass
 class _Group:
     key: str
@@ -111,10 +202,10 @@ class _Group:
         return len(self.items)
 
 
-def _groups_for_items(items: Sequence) -> dict[str, _Group]:
+def _groups_for_items(items: Sequence, group_key=split_group_key) -> dict[str, _Group]:
     raw: dict[str, list] = defaultdict(list)
     for clip in items:
-        raw[split_group_key(clip)].append(clip)
+        raw[group_key(clip)].append(clip)
     groups: dict[str, _Group] = {}
     for key, members in raw.items():
         groups[key] = _Group(
@@ -131,6 +222,7 @@ def _choose_bucketed_val_paths(
     *,
     val_frac: float,
     rng: random.Random,
+    group_key=split_group_key,
 ) -> tuple[set[str], str, list[str]]:
     """Choose held-out raw paths while preferring whole independent groups.
 
@@ -143,7 +235,7 @@ def _choose_bucketed_val_paths(
     session leakage. If it has at least two clips, use one deterministic
     contiguous edge block and report the fallback loudly in diagnostics.
     """
-    groups = _groups_for_items(items)
+    groups = _groups_for_items(items, group_key)
     n = len(items)
     warnings_out: list[str] = []
     if val_frac <= 0.0:
@@ -221,13 +313,17 @@ def _choose_bucketed_val_paths(
         candidates = [key for key in set(bucket_to_groups[bucket]) if can_add_group(key)]
         if not candidates:
             return None
+        # Sort the names first so the candidate list does not depend on set
+        # order, then shuffle: equally good groups are tied, and the stable
+        # sort below leaves ties in seeded order — that is what the split
+        # seed chooses between.
+        candidates.sort()
         rng.shuffle(candidates)
         current = bucket_val_count(bucket)
         candidates.sort(
             key=lambda key: (
                 abs((current + groups[key].bucket_counts.get(bucket, 0)) - target),
                 groups[key].size,
-                key,
             )
         )
         return candidates[0]
@@ -262,13 +358,13 @@ def _choose_bucketed_val_paths(
         ]
         if not candidates:
             break
+        candidates.sort()
         rng.shuffle(candidates)
         current = sum(groups[key].size for key in val_keys)
         candidates.sort(
             key=lambda key: (
                 abs((current + groups[key].size) - n_val_target),
                 groups[key].size,
-                key,
             )
         )
         val_keys.add(candidates[0])
@@ -299,6 +395,8 @@ def _build_split_diagnostics(
     class_warnings: dict[str, list[str]],
     dropped_derived: int,
     unlinked_derived: int,
+    group_key=split_group_key,
+    legacy_derived: int = 0,
 ) -> dict:
     pool = list(raw_clips) + list(derived_clips)
     classes = sorted({_clip_class(c) for c in pool if _clip_class(c)})
@@ -324,17 +422,17 @@ def _build_split_diagnostics(
                 "pool": len(p_b),
                 "train": len(tr_b),
                 "val": len(va_b),
-                "pool_groups": len({split_group_key(c) for c in p_b}),
-                "train_groups": len({split_group_key(c) for c in tr_b}),
-                "val_groups": len({split_group_key(c) for c in va_b}),
+                "pool_groups": len({group_key(c) for c in p_b}),
+                "train_groups": len({group_key(c) for c in tr_b}),
+                "val_groups": len({group_key(c) for c in va_b}),
             }
             buckets[bucket] = row
             if row["pool_groups"] >= 2 and row["train"] > 0 and row["val"] == 0:
                 msg = f"class '{class_name}' bucket '{bucket}' has no val samples"
                 warnings_out.append(msg)
                 class_warnings.setdefault(class_name, []).append(msg)
-        train_groups = {split_group_key(c) for c in tr}
-        val_groups = {split_group_key(c) for c in va}
+        train_groups = {group_key(c) for c in tr}
+        val_groups = {group_key(c) for c in va}
         overlap = sorted(train_groups & val_groups)
         if overlap:
             msg = (
@@ -347,7 +445,7 @@ def _build_split_diagnostics(
             "pool": len(p),
             "train": len(tr),
             "val": len(va),
-            "pool_groups": len({split_group_key(c) for c in p}),
+            "pool_groups": len({group_key(c) for c in p}),
             "train_groups": len(train_groups),
             "val_groups": len(val_groups),
             "buckets": buckets,
@@ -362,6 +460,11 @@ def _build_split_diagnostics(
         warnings_out.append(
             f"{dropped_derived} derived clip(s) dropped because their source was held out"
         )
+    if legacy_derived:
+        warnings_out.append(
+            f"{legacy_derived} legacy augmented corpus clip(s) treated as derived "
+            "variants of their raw recordings (kept out of val)"
+        )
     return {
         "schema_version": 1,
         "strategy": "bucket-session-grouped",
@@ -371,6 +474,7 @@ def _build_split_diagnostics(
         "by_class": diag_by_class,
         "dropped_derived": int(dropped_derived),
         "unlinked_derived": int(unlinked_derived),
+        "legacy_derived": int(legacy_derived),
         "warnings": sorted(set(warnings_out)),
     }
 
@@ -382,6 +486,14 @@ def split_train_val_detailed(
     seed: int = 42,
 ) -> tuple[list, list, dict]:
     rng = random.Random(seed)
+
+    links = _legacy_links(raw_clips)
+    if links.derived:
+        derived_clips = list(derived_clips) + [
+            c for c in raw_clips if _clip_path(c) in links.derived
+        ]
+        raw_clips = [c for c in raw_clips if _clip_path(c) not in links.derived]
+    group_key = links.group_key
 
     by_class: dict[str, list] = defaultdict(list)
     for c in raw_clips:
@@ -395,7 +507,7 @@ def split_train_val_detailed(
     for class_name in sorted(by_class):
         items = list(by_class[class_name])
         val_paths, mode, warnings_for_class = _choose_bucketed_val_paths(
-            class_name, items, val_frac=val_frac, rng=rng,
+            class_name, items, val_frac=val_frac, rng=rng, group_key=group_key,
         )
         modes[class_name] = mode
         class_warnings[class_name].extend(warnings_for_class)
@@ -406,11 +518,11 @@ def split_train_val_detailed(
             (val if _clip_path(clip) in val_paths else train).append(clip)
 
     val_stems = {_path_stem(c) for c in val}
-    val_source_groups = {split_group_key(c) for c in val}
+    val_source_groups = {group_key(c) for c in val}
     dropped = 0
     unlinked = 0
     for c in derived_clips:
-        source_group = _field(c, "source_split_group")
+        source_group = links.derived.get(_clip_path(c)) or _field(c, "source_split_group")
         stem = _field(c, "source_stem")
         if (source_group and source_group in val_source_groups) or (
             stem and stem in val_stems
@@ -442,7 +554,16 @@ def split_train_val_detailed(
         class_warnings=class_warnings,
         dropped_derived=dropped,
         unlinked_derived=unlinked,
+        group_key=group_key,
+        legacy_derived=len(links.derived),
     )
+    if links.derived:
+        log.info(
+            "treated %d legacy augmented corpus clip(s) as derived variants "
+            "(%d linked to a raw session, kept out of val)",
+            len(links.derived),
+            sum(1 for v in links.derived.values() if v.startswith(LEGACY_LINK_PREFIX)),
+        )
     return train, val, diagnostics
 
 

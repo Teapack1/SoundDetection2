@@ -305,6 +305,7 @@ def run(
     mine_detections: bool | None = None,
     min_dbfs: float | None = None,
     device: str | None = None,
+    split_mined: bool | None = None,
 ) -> None:
     cfg = load_config_for_inference(project_id)
     if min_dbfs is not None:
@@ -359,6 +360,7 @@ def run(
             cfg=cfg,
             project_id=project_id,
             classes=mining_classes,
+            split_channels=split_mined,
         )
         if mining_enabled and mining_classes else None
     )

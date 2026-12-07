@@ -1,7 +1,7 @@
 """The production decision core, in one place.
 
 Turning audio into a trigger is one rule, but it existed three times: the live
-runtime (`infer.RealtimeInference`), the FP/h sweep (`runtime.calibrate`) and
+runtime (`infer.RealtimeInference`), the FP/1000 sweep (`runtime.calibrate`) and
 the clip evaluator (`train.eval._runtime_decisions`). Each rendered the rule
 slightly differently, and the differences were not deliberate — the calibrator's
 synthetic clock never engaged the refractory that production applies, and the

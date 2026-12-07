@@ -27,6 +27,7 @@ class DetectionMiner:
         project_id: str,
         classes: set[str],
         output_dir: str | None = None,
+        split_channels: bool | None = None,
     ):
         self.cfg = cfg
         self.layout = ProjectLayout(project_id)
@@ -34,6 +35,9 @@ class DetectionMiner:
         self.classes = set(classes)
         self.library = Library()
         self.root = self.library.root / (output_dir or MINED_CATEGORY)
+        self.split_channels = (
+            bool(cfg.mining.split_channels) if split_channels is None else bool(split_channels)
+        )
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         self.session_id = f"inference-{stamp}-{_uuid.uuid4().hex[:6]}"
         self.count = 0
@@ -108,6 +112,10 @@ class DetectionMiner:
         with open(wav_path.with_suffix(".json"), "w", encoding="utf-8") as f:
             json.dump(sidecar, f, indent=2)
         self.library.append_sidecar(wav_path)
+        if self.split_channels and len(det.active_channels) > 1:
+            # The multichannel clip stays as the archive; training takes the
+            # split channel of the microphone that fired.
+            self.library.split_clip(wav_path)
         # DEBUG, not INFO: the operator-facing DETECT line already reports the
         # trigger clip's path, and threshold-kind clips are background capture —
         # logging each one floods the console. They are counted in stats instead.

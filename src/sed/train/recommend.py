@@ -590,7 +590,7 @@ def _apply_preset_profile(
         _put(rec, "bn_recalibrate", True,
              "frozen-BN fine-tunes deploy better with running stats re-measured on venue data")
         _put(rec, "calibrate_after", True,
-             "deployment step: sweep thresholds on venue negatives to the target FP/h")
+             "deployment step: sweep thresholds on venue negatives to the false-fire budget per 1000 clips")
         return
 
     if preset_id == "venue_probe" and has_weights:

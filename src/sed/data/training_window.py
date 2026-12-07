@@ -1,0 +1,157 @@
+"""The one definition of the model window a clip contributes to training.
+
+Training, dataset-fitted feature scaling and INT8 export calibration must all
+see the same audio, so they load clips through :func:`load_training_window`:
+
+1. **channel** — mono clips as stored; a multichannel recording contributes the
+   microphone that triggered it (the loudest triggered one), never blindly
+   column 0. Prefer per-channel splits (``sed record --split``; mined clips are
+   split automatically) — compose trains on those instead of the original.
+2. **rate** — resampled to the model rate.
+3. **framing** — clips longer than the window are cropped so the onset sits
+   ``Config.window_lead_in_s()`` into it, the geometry the onset-gated runtime
+   scores. The onset is, best first: a human-confirmed event interval, the
+   sidecar's ``onset_offset_s`` (recorder-exact; inherited by augmented
+   variants), then the spectral-flux locator.
+
+Torch-free: the stats fit runs on page-load paths.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import soundfile as sf
+
+from sed.audio.resample import resample_audio
+from sed.data.library import _coerce_float_map, coerce_channel_list
+
+_UNSET = object()
+
+
+def read_sidecar(path: str | Path) -> dict[str, Any]:
+    """The clip's JSON sidecar, ``{}`` when it has none.
+
+    A sidecar that exists but cannot be parsed is an error: it carries the
+    clip's labels and onset, and silently ignoring it would train on a guess.
+    """
+    sidecar = Path(path).with_suffix(".json")
+    if not sidecar.exists():
+        return {}
+    try:
+        meta = json.loads(sidecar.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 — re-raised with the path
+        raise RuntimeError(f"unreadable sidecar {sidecar}: {exc}") from exc
+    return meta if isinstance(meta, dict) else {}
+
+
+def primary_audio_column(meta: dict[str, Any], n_columns: int) -> int:
+    """Column of a stored WAV that holds the microphone which triggered it."""
+    if n_columns <= 1:
+        return 0
+    recorded = coerce_channel_list(meta.get("recorded_channels") or meta.get("active_channels"))
+    triggered = coerce_channel_list(meta.get("triggered_channels"))
+    if not triggered and meta.get("best_channel") is not None:
+        triggered = coerce_channel_list([meta.get("best_channel")])
+    peaks = _coerce_float_map(meta.get("triggered_peak_dbfs"))
+    candidates = [ch for ch in triggered if ch in recorded and recorded.index(ch) < n_columns]
+    if not candidates:
+        return 0
+    best = max(candidates, key=lambda ch: peaks.get(str(ch), float("-inf")))
+    return recorded.index(best)
+
+
+def confirmed_intervals(meta: dict[str, Any]) -> list[dict]:
+    return [
+        row for row in (meta.get("event_intervals") or [])
+        if isinstance(row, dict) and bool(row.get("confirmed"))
+    ]
+
+
+def recorded_onset_s(meta: dict[str, Any]) -> float | None:
+    """Onset from metadata: earliest confirmed interval, else ``onset_offset_s``."""
+    onsets = []
+    for interval in confirmed_intervals(meta):
+        try:
+            onsets.append(float(interval["onset_s"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+    if onsets:
+        return min(onsets)
+    value = meta.get("onset_offset_s")
+    try:
+        return float(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def load_clip_wave(path: str | Path, sample_rate: int, meta: dict[str, Any]) -> np.ndarray:
+    """The clip's primary channel at ``sample_rate``."""
+    try:
+        data, sr = sf.read(str(path), dtype="float32", always_2d=True)
+    except Exception as exc:  # noqa: BLE001 — re-raised with the path
+        raise RuntimeError(f"failed to read audio {str(path)!r}: {type(exc).__name__}: {exc}") from exc
+    if data.shape[0] == 0:
+        raise RuntimeError(f"failed to read audio {str(path)!r}: empty audio")
+    wave = data[:, primary_audio_column(meta, int(data.shape[1]))]
+    if int(sr) != int(sample_rate):
+        wave = resample_audio(wave, orig_sr=int(sr), target_sr=int(sample_rate))
+    return wave
+
+
+def load_training_window(
+    path: str | Path,
+    sample_rate: int,
+    window_seconds: float,
+    lead_in_s: float,
+    *,
+    meta: dict[str, Any] | None = None,
+    onset_cache: dict[str, Any] | None = None,
+) -> tuple[np.ndarray, float]:
+    """``(window, crop_offset_s)`` for one clip — see the module docstring.
+
+    ``crop_offset_s`` maps original-clip times (event intervals) into the
+    window. ``onset_cache`` memoises the flux locator per path.
+    """
+    from sed.audio.features import window_sample_count
+    from sed.data.augment import _ensure_length
+
+    sample_rate = int(sample_rate)
+    meta = read_sidecar(path) if meta is None else meta
+    wave = load_clip_wave(path, sample_rate, meta)
+    target_n = window_sample_count(sample_rate, float(window_seconds))
+    start = 0
+    excess = len(wave) - target_n
+    if excess > 0:
+        onset = _onset_sample(str(path), wave, sample_rate, meta, onset_cache)
+        start = excess // 2 if onset is None else int(
+            min(max(onset - int(round(float(lead_in_s) * sample_rate)), 0), excess)
+        )
+        wave = wave[start:start + target_n]
+    return _ensure_length(wave, target_n), start / float(sample_rate)
+
+
+def _onset_sample(
+    path: str,
+    wave: np.ndarray,
+    sample_rate: int,
+    meta: dict[str, Any],
+    cache: dict[str, Any] | None,
+) -> int | None:
+    if cache is not None:
+        cached = cache.get(path, _UNSET)
+        if cached is not _UNSET:
+            return cached
+    onset_s = recorded_onset_s(meta)
+    if onset_s is not None:
+        onset = int(round(onset_s * sample_rate))
+    else:
+        from sed.data.augment import _frame_to_sample, _locate_transient_frame
+
+        onset = int(_frame_to_sample(_locate_transient_frame(wave, sample_rate), sample_rate))
+    if cache is not None:
+        cache[path] = onset
+    return onset

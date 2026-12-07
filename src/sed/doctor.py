@@ -239,7 +239,7 @@ def doctor_train(cfg: Config, project_id: str) -> list[Check]:
 
     # --- (a) split files exist and parse ---
     # train.csv is the whole train+val pool; val is carved out live at train
-    # time (seeded by cfg.training.seed), so preview that same split here
+    # time (seeded by cfg.dataset.split_seed), so preview that same split here
     # rather than requiring a persisted val.csv.
     import csv as csvlib
     from sed.data.splits import split_pool_rows
@@ -252,9 +252,9 @@ def doctor_train(cfg: Config, project_id: str) -> list[Check]:
             return out
         with open(p, "r", encoding="utf-8") as f:
             pool_rows[name] = list(csvlib.DictReader(f))
-    val_fraction = float(getattr(cfg.dataset, "val_fraction", 0.15) or 0.15)
+    val_fraction = float(cfg.dataset.val_fraction)
     train_rows, val_rows, _modes = split_pool_rows(
-        pool_rows["train"], val_frac=val_fraction, seed=cfg.training.seed,
+        pool_rows["train"], val_frac=val_fraction, seed=cfg.dataset.split_seed,
     )
     splits: dict[str, list[dict]] = {"train": train_rows, "val": val_rows, "test": pool_rows["test"]}
     test_note = " (frozen)" if len(splits["test"]) else " (empty — no library test clips)"
@@ -525,11 +525,11 @@ def recommend_training_hyperparams(cfg: Config, project_id: str) -> list[Recomme
         with open(p, "r", encoding="utf-8") as f:
             pool_rows[split] = list(_csv.DictReader(f))
     # train.csv is the whole train+val pool; preview the same live split
-    # train time uses (seeded by cfg.training.seed) rather than requiring a
+    # train time uses (seeded by cfg.dataset.split_seed) rather than requiring a
     # persisted val.csv.
-    val_fraction = float(getattr(cfg.dataset, "val_fraction", 0.15) or 0.15)
+    val_fraction = float(cfg.dataset.val_fraction)
     train_rows, val_rows, _modes = split_pool_rows(
-        pool_rows["train"], val_frac=val_fraction, seed=cfg.training.seed,
+        pool_rows["train"], val_frac=val_fraction, seed=cfg.dataset.split_seed,
     )
     rows_by_split = {"train": train_rows, "val": val_rows, "test": pool_rows["test"]}
     for split, rows in rows_by_split.items():

@@ -16,8 +16,6 @@ EfficientAT is loaded from `vendor/EfficientAT/`, a git submodule of
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
-
 import torch
 import torch.nn as nn
 
@@ -29,7 +27,7 @@ from sed.train.backbones import (
 
 log = logging.getLogger(__name__)
 
-__all__ = ["EFFICIENTAT_PATH", "_load_efficientat", "SedModel", "AsymmetricFocalLoss"]
+__all__ = ["EFFICIENTAT_PATH", "_load_efficientat", "SedModel", "AsymmetricLoss"]
 
 
 # ---------------------------------------------------------------------------
@@ -120,48 +118,39 @@ class SedModel(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# Asymmetric focal loss
+# Asymmetric loss
 # ---------------------------------------------------------------------------
 
 
-class AsymmetricFocalLoss(nn.Module):
-    """Per-class focal loss with separate γ for negative-role classes.
+class AsymmetricLoss(nn.Module):
+    """Asymmetric loss for independent sigmoid outputs (Ridnik et al., 2021).
 
-    γ controls hard-example focusing, not class-frequency balance. Frequency
-    imbalance is handled once by the shared training sampler. Defaults mirror
-    ``TrainingCfg.focal_gamma_*``.
+    Focusing is decided by the *target polarity*, not by the class: every
+    output sees positive targets (its own clips) and negative targets (every
+    other clip). With p = sigmoid(logit)::
+
+        positive target:  -(1 - p)^gamma_pos * log(p)
+        negative target:  -p_m^gamma_neg * log(1 - p_m),  p_m = max(p - clip, 0)
+
+    ``gamma_neg > gamma_pos`` down-weights the flood of easy negative targets
+    that a mostly-background corpus produces, and the ``clip`` shift zeroes the
+    loss of negatives the model already scores below ``clip`` — it also
+    tolerates a few mislabelled negatives. Class frequency is corrected once,
+    by the training sampler, not here.
     """
 
-    def __init__(
-        self,
-        num_classes: int,
-        negative_indices: Sequence[int] = (),
-        gamma_pos: float = 1.0,
-        gamma_neg: float = 2.0,
-    ):
+    def __init__(self, gamma_pos: float = 0.0, gamma_neg: float = 4.0, clip: float = 0.05):
         super().__init__()
-        self.num_classes = num_classes
-        self.neg_idx = list(negative_indices)
-        self.gamma_pos = gamma_pos
-        self.gamma_neg = gamma_neg
-        # Retain an all-one buffer for compatibility with historical focal-loss
-        # checkpoints, which persisted this state under the same key.
-        self.register_buffer("class_weights", torch.ones(num_classes))
+        self.gamma_pos = float(gamma_pos)
+        self.gamma_neg = float(gamma_neg)
+        self.clip = float(clip)
 
     def forward(self, logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
-        """Multi-label: targets ∈ [0, 1]^{B×C}."""
-        bce = nn.functional.binary_cross_entropy_with_logits(
-            logits, targets, reduction="none"
-        )
-        prob = torch.sigmoid(logits)
-        # focal modulation per class
-        gammas = torch.full((self.num_classes,), self.gamma_pos,
-                            device=logits.device, dtype=logits.dtype)
-        if self.neg_idx:
-            gammas[self.neg_idx] = self.gamma_neg
-        # for positives in target: focusing factor (1-p)^γ
-        # for negatives in target: focusing factor p^γ
-        pt = torch.where(targets >= 0.5, prob, 1.0 - prob)
-        focal = (1 - pt).pow(gammas.unsqueeze(0))
-        loss = focal * bce * self.class_weights.unsqueeze(0)
-        return loss.mean()
+        """Multi-label: targets in {0, 1}^{B x C} (thresholded at 0.5)."""
+        positive = targets >= 0.5
+        prob = torch.sigmoid(logits.float())
+        prob_neg = (prob - self.clip).clamp(min=0.0) if self.clip > 0 else prob
+        eps = 1e-8
+        loss_pos = -((1.0 - prob) ** self.gamma_pos) * torch.log(prob.clamp(min=eps))
+        loss_neg = -(prob_neg ** self.gamma_neg) * torch.log((1.0 - prob_neg).clamp(min=eps))
+        return torch.where(positive, loss_pos, loss_neg).mean()

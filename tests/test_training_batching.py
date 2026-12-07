@@ -140,7 +140,7 @@ def test_standardized_linear_preflight_accepts_fresh_stats_and_records_provenanc
         ("standardize_stats_resolved", False, "statistics are not resolved"),
         ("standardize_stats_dataset_sha256", "", "dataset SHA-256 is missing"),
         ("standardize_stats_clips", 0, "clip count must be positive"),
-        ("standardize_stats_split_seed", -1, "does not match training seed"),
+        ("standardize_stats_split_seed", -1, "does not match dataset.split_seed"),
         (
             "standardize_stats_val_fraction",
             0.0,

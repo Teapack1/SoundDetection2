@@ -200,8 +200,9 @@ def test_feature_stats_endpoint_fits_standardized_linear_on_training_split_only(
     cfg = Config.model_validate({
         "model": {"sample_rate": 44_100},
         "features": {"window_seconds": 0.4},
-        "dataset": {"val_fraction": 0.25},
-        "training": {"seed": 43},
+        "dataset": {"val_fraction": 0.25, "split_seed": 43},
+        # The training seed must not leak into the statistics split.
+        "training": {"seed": 7},
     })
     port = _free_port()
     handler = make_handler(
@@ -3860,7 +3861,7 @@ def test_library_tab_renders_dataset_designer_controls(tmp_path):
     assert "Read these as different mechanisms:" not in html
     for term in ("TP / FP / FN", "macro average", "independent recording group", "leakage",
                  "FFT / window / hop", "sample rate / Nyquist", "BatchNorm statistics refresh",
-                 "FP/hour deployment calibration", "OpenVINO"):
+                 "FP/1000 deployment calibration", "OpenVINO"):
         assert term in html
     assert 'id="train-loss-objective-heading"' in html
     assert 'id="train-data-sampling-heading"' in html

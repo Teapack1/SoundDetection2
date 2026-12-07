@@ -108,9 +108,9 @@ def training_metric_descriptor(cfg: Any) -> dict[str, Any]:
         return {
             "objective": "supervised",
             "effective_loss": "asymmetric_focal",
-            "effective_loss_label": "Asym focal",
-            "val_loss_label": "val focal",
-            "val_loss_description": "Asymmetric focal loss over independent sigmoid labels; lower is better.",
+            "effective_loss_label": "ASL",
+            "val_loss_label": "val ASL",
+            "val_loss_description": "Asymmetric loss (per-polarity focusing + negative probability shift) over independent sigmoid labels; lower is better.",
             "probability_mode": "sigmoid",
             "val_accuracy_key": "val/accuracy",
             "val_accuracy_label": "val acc",

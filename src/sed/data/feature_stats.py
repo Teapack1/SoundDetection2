@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import soundfile as sf
 
 log = logging.getLogger(__name__)
 
@@ -42,27 +41,25 @@ MINMAX_PERCENTILES: tuple[float, float] = (1.0, 99.0)
 
 
 def load_training_window(
-    path: str | Path, sample_rate: int, window_seconds: float
+    path: str | Path, sample_rate: int, window_seconds: float, lead_in_s: float,
 ) -> np.ndarray:
     """Load one clip exactly as ``SedDataset._load`` feeds training.
 
-    First channel (not a downmix), resampled to the model rate, deterministic
-    center-crop / end-pad to one window. The feature-lab preview loader
-    (``load_feature_window``) head-crops and mean-downmixes, which diverges
-    from training whenever the window is shorter than the clip — fitted
-    statistics must see the training distribution.
+    Delegates to :func:`sed.data.training_window.load_training_window` — the
+    triggering microphone, resampled, onset-aligned crop — so fitted
+    statistics see the training distribution, not a preview loader's.
     """
-    from sed.audio.features import window_sample_count
-    from sed.audio.resample import resample_audio
-    from sed.data.augment import _ensure_length
+    from sed.data.training_window import load_training_window as _load
 
-    data, sr = sf.read(str(path), dtype="float32", always_2d=True)
-    if data.shape[0] == 0:
-        raise RuntimeError(f"failed to read audio {str(path)!r}: empty audio")
-    wave = data[:, 0]
-    if int(sr) != int(sample_rate):
-        wave = resample_audio(wave, orig_sr=int(sr), target_sr=int(sample_rate))
-    return _ensure_length(wave, window_sample_count(int(sample_rate), float(window_seconds)))
+    return _load(path, int(sample_rate), float(window_seconds), float(lead_in_s))[0]
+
+
+def _lead_in_s(cfg: Any, window_seconds: float) -> float:
+    """Training's onset lead-in for this window (see Config.window_lead_in_s)."""
+    from sed.data.augment import set_augment_features
+
+    set_augment_features(cfg)   # the flux locator analyses in the model geometry
+    return min(float(cfg.onset.preroll_ms) / 1000.0, float(window_seconds) * 0.30)
 
 
 def balanced_stats_rows(rows: list[dict], *, limit: int, seed: int) -> list[dict]:
@@ -375,7 +372,7 @@ def fit_feature_scaling(
     if not rows:
         raise ValueError("no composed train.csv — compose the dataset first")
 
-    split_seed = int(cfg.training.seed)
+    split_seed = int(cfg.dataset.split_seed)
     val_fraction = float(cfg.dataset.val_fraction)
     train_rows, _val_rows, _diagnostics = split_pool_rows_detailed(
         rows, val_frac=val_fraction, seed=split_seed,
@@ -441,6 +438,7 @@ def fit_feature_scaling(
 
     extractor = _bare_extractor(features, int(sample_rate))
     window_seconds = float(getattr(features, "window_seconds", 1.0))
+    lead_in_s = _lead_in_s(cfg, window_seconds)
 
     total = 0
     mean = 0.0
@@ -490,7 +488,7 @@ def fit_feature_scaling(
         path = str(row["path"])
         try:
             batch.append(load_training_window(
-                path, int(sample_rate), window_seconds,
+                path, int(sample_rate), window_seconds, lead_in_s,
             ))
             batch_paths.append(path)
             batch_groups.append(str(split_group_key(row)))
@@ -574,7 +572,7 @@ def _drift_cache_key(cfg: Any, layout: Any) -> str:
     payload = {
         "dataset_sha256": sha256_file(train_csv) if train_csv.exists() else "",
         "sample_rate": int(cfg.model.sample_rate),
-        "seed": int(cfg.training.seed),
+        "seed": int(cfg.dataset.split_seed),
         "scaling_method": str(getattr(features, "scaling_method", "none")),
         "scaling_scope": str(getattr(features, "scaling_scope", "global")),
         "scaling_stats": {
@@ -664,12 +662,13 @@ def measure_scaling_drift(
     if not rows:
         return {"status": "skipped", "reason": "no composed train.csv"}
 
-    sample = balanced_stats_rows(rows, limit=max(1, int(limit)), seed=int(cfg.training.seed))
+    sample = balanced_stats_rows(rows, limit=max(1, int(limit)), seed=int(cfg.dataset.split_seed))
     if not sample:
         return {"status": "skipped", "reason": "no clips to measure"}
 
     extractor = _bare_extractor(features, sample_rate)
     window_seconds = float(getattr(features, "window_seconds", 1.0))
+    lead_in_s = _lead_in_s(cfg, window_seconds)
     band_count = 0
     band_mean: np.ndarray | None = None
     band_m2: np.ndarray | None = None
@@ -700,7 +699,9 @@ def measure_scaling_drift(
 
     for row in sample:
         try:
-            batch.append(load_training_window(str(row["path"]), sample_rate, window_seconds))
+            batch.append(load_training_window(
+                str(row["path"]), sample_rate, window_seconds, lead_in_s,
+            ))
         except Exception as exc:  # one unreadable clip is not a verdict
             log.warning("scaling drift: skipping unreadable clip %s: %s", row["path"], exc)
             continue

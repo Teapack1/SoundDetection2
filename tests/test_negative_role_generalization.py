@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-import torch
 
 from sed.config import Config, TargetCfg
 
@@ -98,30 +97,6 @@ def test_zero_role_config_no_negative_class_is_closed_set():
 
 
 # --- Training layer: multiple negative-role indices ------------------------
-
-def test_asymmetric_focal_loss_applies_gamma_neg_to_every_negative_index():
-    from sed.train.model import AsymmetricFocalLoss
-
-    loss = AsymmetricFocalLoss(
-        num_classes=4, negative_indices=[0, 2], gamma_pos=1.0, gamma_neg=3.0,
-    )
-    logits = torch.zeros(1, 4)
-    targets = torch.zeros(1, 4)
-    targets[0, 1] = 1.0  # the one true positive is a non-negative column
-
-    # Directly probe the internal gamma buffer construction via forward: with
-    # logits all zero, prob=0.5 everywhere, so the focal factor is
-    # (1-0.5)**gamma = 0.5**gamma. Reconstruct it the same way the loss does.
-    gammas = torch.full((4,), 1.0)
-    gammas[[0, 2]] = 3.0
-    expected_focal = (0.5) ** gammas
-    bce = torch.nn.functional.binary_cross_entropy_with_logits(
-        logits, targets, reduction="none"
-    )
-    expected = (expected_focal.unsqueeze(0) * bce).mean()
-    actual = loss(logits, targets)
-    assert actual.item() == pytest.approx(expected.item(), rel=1e-5)
-
 
 def test_class_balance_weights_pools_two_negative_classes_by_size():
     from sed.train.datamodule import _class_balance_weights

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -30,7 +31,7 @@ from sed.audio.features import (
 from sed.config import Config
 from sed.train.backbones import apply_train_depth, describe_train_depth
 from sed.train.fine_tuning import resolve_fine_tune_plan
-from sed.train.model import AsymmetricFocalLoss, SedModel
+from sed.train.model import AsymmetricLoss, SedModel
 from sed.train.objective import (
     BCE_LOSSES,
     is_single_label_loss,
@@ -43,11 +44,15 @@ from sed.train.objective import (
 log = logging.getLogger(__name__)
 
 
-# Supervised checkpoint selection deliberately measures the production-style
-# decision layer at one stable operating point.  Keep these names stable: they
-# are persisted in metrics.csv, training_report.json, and manifest.json.
+# Checkpoint selection and early stopping both maximise VAL_SELECTION_KEY: the
+# band-pAUC of the runtime-gated macro-recall vs false-fires-per-1000 curve
+# (see sed.train.operating_point.selection_score). It rewards detecting and
+# naming every firing class while penalising fires on negatives and suppressor
+# near-misses, without committing to one threshold — thresholds are calibrated
+# after training. The fixed-threshold numbers below are logged as diagnostics.
+VAL_SELECTION_KEY = "val/selection_score"
+VAL_SELECTION_FALLBACK_KEY = "val/selection_score_fallback"
 FIXED_SELECTION_THRESHOLD = 0.90
-FIXED_SELECTION_RECALL_FLOOR = 0.95
 VAL_FIXED_RECALL_KEY = "val/recall_macro_targets_at_0_9"
 VAL_FIXED_FP_KEY = "val/positive_triggers_per_1000_negatives_at_0_9"
 VAL_FIXED_NEGATIVE_COUNT_KEY = "val/negative_clip_count"
@@ -133,16 +138,21 @@ def fixed_threshold_trigger_counts(
         dim=0, dtype=torch.long
     )
 
-    any_true_target = target_bin.index_select(1, positive_index).any(dim=1)
-    if not negative_indices:
-        truly_negative = ~any_true_target
-    else:
-        # A malformed multi-label row that marks both a target and a
-        # negative-role class is not a truly negative clip and must not
-        # inflate the false-trigger denominator.
-        truly_negative = (
-            target_bin.index_select(1, neg_index_tensor).any(dim=1) & ~any_true_target
-        )
+    # A false-trigger opportunity is any clip whose true label cannot fire:
+    # negative-role clips AND suppressor-labelled near-misses (cutlery firing a
+    # glass class is the false alarm that matters most in a venue).
+    firing_index = positive_index
+    if firing_mask is not None:
+        firing_cols = [
+            idx for idx in positive_indices
+            if bool(firing_mask[idx])
+        ]
+        firing_index = torch.tensor(firing_cols, dtype=torch.long, device=probabilities.device)
+    any_true_firing = (
+        target_bin.index_select(1, firing_index).any(dim=1)
+        if firing_index.numel() else torch.zeros_like(triggered)
+    )
+    truly_negative = target_bin.any(dim=1) & ~any_true_firing
     negative_clips = truly_negative.sum(dtype=torch.long)
     negative_triggers = (triggered & truly_negative).sum(dtype=torch.long)
     return target_tp, target_support, negative_triggers, negative_clips
@@ -209,17 +219,48 @@ def _fmt_param_count(n: int) -> str:
     return str(n)
 
 
-def mixup_batch(x: torch.Tensor, y: torch.Tensor, alpha: float) -> tuple[torch.Tensor, torch.Tensor]:
-    """Batch mixup: convex-combine spectrograms and their soft targets.
+# A mixed-in component weighted below this is effectively absent from a
+# log-domain blend, so it contributes no labels (the dominant one always does).
+MIXUP_LABEL_FLOOR = 0.2
 
-    Only valid for the multi-label BCE clip objective, which consumes the soft
-    labels directly. Single-label CE and frame targets stay untouched, and the
-    asymmetric focal loss hard-thresholds targets at 0.5 — soft mixed labels
-    would flip its focusing direction — so mixup is gated to BCE.
+
+def mixup_batch(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    alpha: float,
+    *,
+    negative_indices: Sequence[int] = (),
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Batch mixup with presence (union) labels.
+
+    The labels say what is *in* the mix, not how much of it: a clink blended
+    with background is still a clink, so it is labelled a clink at full
+    strength — never a 60 % clink and 40 % ``_negative``. Each component whose
+    weight reaches ``MIXUP_LABEL_FLOOR`` (and always the dominant one)
+    contributes its labels; event columns (targets and suppressors) take the
+    union. Negative-role columns describe the *absence* of events, so they stay
+    1 only when no contributing component carries an event.
+
+    Labels stay hard 0/1, so this composes with BCE and the asymmetric loss.
+    Single-label CE cannot express two present classes and is not mixed.
     """
     lam = float(torch.distributions.Beta(alpha, alpha).sample())
     perm = torch.randperm(x.shape[0], device=x.device)
-    return lam * x + (1.0 - lam) * x[perm], lam * y + (1.0 - lam) * y[perm]
+    x_mix = lam * x + (1.0 - lam) * x[perm]
+
+    use_a = lam >= MIXUP_LABEL_FLOOR or lam >= 1.0 - lam
+    use_b = (1.0 - lam) >= MIXUP_LABEL_FLOOR or (1.0 - lam) > lam
+    zeros = torch.zeros_like(y)
+    y_mix = torch.maximum(y if use_a else zeros, y[perm] if use_b else zeros)
+    negative = [int(i) for i in negative_indices]
+    if negative:
+        events = [i for i in range(y.shape[1]) if i not in set(negative)]
+        if events:
+            has_event = y_mix[:, events].amax(dim=1, keepdim=True) >= 0.5
+            y_mix[:, negative] = torch.where(
+                has_event, torch.zeros_like(y_mix[:, negative]), y_mix[:, negative],
+            )
+    return x_mix, y_mix
 
 
 def split_decay_param_groups(params: list, lr: float, weight_decay: float) -> list[dict]:
@@ -244,6 +285,9 @@ class SedLitModule(L.LightningModule):
         # layer that will actually be deployed. None (every non-negative class
         # fires) leaves the metric bit-identical to before.
         roles = cfg.class_roles(list(classes))
+        self._roles = dict(roles)
+        self._val_probs: list[torch.Tensor] = []
+        self._val_targets: list[torch.Tensor] = []
         self.negative_indices: list[int] = [
             i for i, name in enumerate(classes) if roles.get(name) == "negative"
         ]
@@ -265,12 +309,13 @@ class SedLitModule(L.LightningModule):
         self._mixup_active = (
             self.mixup_alpha > 0
             and not self.frame_task
-            and self.loss_name in BCE_LOSSES
+            and (self.loss_name in BCE_LOSSES or self.loss_name == "asymmetric_focal")
         )
         if self.mixup_alpha > 0 and not self._mixup_active:
             log.warning(
-                "training.mixup_alpha=%s is ignored for loss %r — mixup soft "
-                "labels are only consumed by the bce_logits objective",
+                "training.mixup_alpha=%s is ignored for loss %r — mixup labels "
+                "mark every class present in the mix, which a single-label "
+                "objective cannot express",
                 self.mixup_alpha,
                 self.loss_name,
             )
@@ -310,11 +355,10 @@ class SedLitModule(L.LightningModule):
             # checkpoints that stored loss weights remain load-compatible.
             self.loss_fn = nn.CrossEntropyLoss(weight=torch.ones(self.num_classes))
         elif self.loss_name == "asymmetric_focal":
-            self.loss_fn = AsymmetricFocalLoss(
-                num_classes=self.num_classes,
-                negative_indices=self.negative_indices,
+            self.loss_fn = AsymmetricLoss(
                 gamma_pos=cfg.training.focal_gamma_pos,
                 gamma_neg=cfg.training.focal_gamma_neg,
+                clip=cfg.training.focal_clip,
             )
         elif self.loss_name in BCE_LOSSES:
             self.loss_fn = nn.BCEWithLogitsLoss(
@@ -377,7 +421,9 @@ class SedLitModule(L.LightningModule):
             self.log("train/loss", loss, on_epoch=True, prog_bar=True)
             return loss
         if self._mixup_active and x.shape[0] > 1:
-            x, y = mixup_batch(x, y, self.mixup_alpha)
+            x, y = mixup_batch(
+                x, y, self.mixup_alpha, negative_indices=self.negative_indices,
+            )
         logits = self(x)
         loss = self.loss_fn(logits, targets_to_indices(y)) if self.single_label else self.loss_fn(logits, y)
         self.log("train/loss", loss, on_epoch=True, prog_bar=True)
@@ -423,6 +469,11 @@ class SedLitModule(L.LightningModule):
         self._val_fixed_target_support.add_(fixed_counts[1])
         self._val_fixed_negative_triggers.add_(fixed_counts[2])
         self._val_fixed_negative_clips.add_(fixed_counts[3])
+        self._val_probs.append(prob.detach().float().cpu())
+        self._val_targets.append(
+            F.one_hot(y_idx, self.num_classes).float().cpu()
+            if self.single_label else (y >= 0.5).float().cpu()
+        )
         if self.single_label:
             acc = (torch.argmax(prob, dim=1) == y_idx).float().mean()
         else:
@@ -476,6 +527,12 @@ class SedLitModule(L.LightningModule):
             VAL_FIXED_NEGATIVE_TRIGGER_COUNT_KEY,
             fixed_negative_triggers.float(),
         )
+        target_ap = ap[target_mask].mean() if target_mask.any() else ap.mean()
+        score, fallback = self._selection_score(float(target_ap))
+        self.log(VAL_SELECTION_KEY, score, prog_bar=True)
+        self.log(VAL_SELECTION_FALLBACK_KEY, float(fallback))
+        self._val_probs.clear()
+        self._val_targets.clear()
         self.val_ap.reset()
         self.val_f1.reset()
         self.val_precision.reset()
@@ -484,6 +541,45 @@ class SedLitModule(L.LightningModule):
         self._val_fixed_target_support.zero_()
         self._val_fixed_negative_triggers.zero_()
         self._val_fixed_negative_clips.zero_()
+
+    def _selection_score(self, target_ap: float) -> tuple[float, bool]:
+        """(score, fell_back) for checkpoint selection and early stopping.
+
+        The operating-curve band-pAUC when validation has both target and
+        non-target clips; otherwise target AP (still threshold-free), and 0.0
+        as the last resort so the monitored value is always finite.
+        """
+        from sed.train.operating_point import selection_score, sweep
+
+        score = None
+        if self._val_probs:
+            curve = sweep(
+                torch.cat(self._val_probs).numpy(),
+                torch.cat(self._val_targets).numpy(),
+                list(self.classes),
+                negative_max=float(self.cfg.inference.negative_max),
+                margin=float(self.cfg.inference.margin_to_second_best),
+                roles=self._roles,
+            )
+            score = selection_score(curve)
+        if score is not None and math.isfinite(score):
+            return float(score), False
+        if math.isfinite(target_ap):
+            return float(target_ap), True
+        return 0.0, True
+
+    def on_load_checkpoint(self, checkpoint: dict) -> None:
+        """Loss-function buffers are not part of the model: drop any the
+        current objective does not define, so a checkpoint loads regardless of
+        which loss implementation wrote it."""
+        state = checkpoint.get("state_dict") or {}
+        current = set(self.state_dict())
+        for key in [k for k in state if k.startswith("loss_fn.") and k not in current]:
+            del state[key]
+
+    def on_validation_epoch_start(self):
+        self._val_probs.clear()
+        self._val_targets.clear()
 
     @staticmethod
     def _distributed_sum(value: torch.Tensor) -> torch.Tensor:
