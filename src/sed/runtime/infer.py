@@ -203,6 +203,12 @@ class RealtimeInference:
         # settings that recorded/trained the data, so live onsets match.
         self._pending_onsets: collections.deque[int] = collections.deque()
         self._onset_lock = threading.Lock()
+        # Review F2: after a device dropout the detectors and resamplers start
+        # over (their filter history belongs to the old stream). The ring keeps
+        # its sample clock, so onsets found after the reset are offset by the
+        # ring index of the join.
+        self._onset_base_idx = 0
+        self._onset_gap_seen: int | None = None
         on_block_cb: Callable[[np.ndarray, int], None] | None = None
         if self.onset_gating:
             from sed.audio.onset import OnsetMerger, StreamingSuperflux
@@ -777,6 +783,10 @@ class RealtimeInference:
         transient are collapsed via `_onset_cooldown_n`.
         """
         try:
+            capture = getattr(self, "capture", None)
+            gap = capture.ring.discontinuity_idx if capture is not None else None
+            if gap is not None and gap != self._onset_gap_seen:
+                self._reset_onset_state(gap)
             new_onsets: list[int] = []
             for det, rs, ch in zip(
                 self._onset_detectors, self._onset_resamplers, self.active_channels
@@ -789,7 +799,7 @@ class RealtimeInference:
                 self._update_mic_onset_status(det, ch, events)
                 for ev in events:
                     new_onsets.append(
-                        model_rate_index(
+                        self._onset_base_idx + model_rate_index(
                             ev.sample_idx, self.feature_sample_rate, self.record_sample_rate
                         )
                     )
@@ -799,6 +809,29 @@ class RealtimeInference:
                 self._pending_onsets.extend(self._onset_merger.push(new_onsets))
         except Exception:  # noqa: BLE001 — never let the audio callback die
             log.exception("onset block callback failed")
+
+    def _reset_onset_state(self, gap_idx: int) -> None:
+        """Start onset detection over at a device dropout (audio thread).
+
+        Filter and median history from before the gap would put a false onset
+        at the join and judge new audio against an old baseline. Onsets still
+        queued from before the gap would read windows that span it.
+        """
+        for rs in self._onset_resamplers:
+            rs.reset()
+        for det in self._onset_detectors:
+            det.reset()
+        self._onset_merger.reset()
+        with self._onset_lock:
+            dropped = len(self._pending_onsets)
+            self._pending_onsets.clear()
+        self._onset_base_idx = int(gap_idx)
+        self._onset_gap_seen = int(gap_idx)
+        self.stats["audio_dropouts"] = int(self.stats.get("audio_dropouts", 0)) + 1
+        log.warning(
+            "audio input reconnected; onset detection restarted%s",
+            f" ({dropped} queued onset(s) dropped)" if dropped else "",
+        )
 
     def _update_mic_onset_status(self, detector, channel: int, events: list) -> None:
         mic_status = self.stats.get("mic_status", {})

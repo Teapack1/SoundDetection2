@@ -13,6 +13,7 @@ Design goals:
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -118,6 +119,29 @@ def resolve_device(name_or_index: str | int) -> int:
         choices = ", ".join(f"[{d.index}] {d.name}" for d in matches)
         raise ValueError(f"Ambiguous input device {name_or_index!r}: {choices}")
     raise ValueError(f"No input device matching {name_or_index!r}")
+
+
+# ALSA names carry the card and device number, e.g. "UMC404HD 192k: USB Audio
+# (hw:1,0)". The card number can change when the interface is re-plugged.
+_ALSA_HW_SUFFIX = re.compile(r"\s*\(hw:\d+,\d+\)\s*$")
+
+
+def stable_device_name(name: str) -> str:
+    """A device name without the ALSA card number, for matching after a re-plug."""
+    return _ALSA_HW_SUFFIX.sub("", str(name)).strip()
+
+
+def reinitialize_portaudio() -> None:
+    """Make PortAudio scan the devices again.
+
+    PortAudio reads the device list once, when it is initialised. After a USB
+    interface is unplugged and plugged back in, the old index is stale or
+    belongs to another device until PortAudio is terminated and initialised
+    again (review F2). This also stops every other stream of this process.
+    """
+    sd = _sd()
+    sd._terminate()
+    sd._initialize()
 
 
 # ---------------------------------------------------------------------------
@@ -247,6 +271,14 @@ class AudioCapture:
     """Continuous capture into a ring buffer.
 
     Optionally runs an extra callback on each block (for onset detection).
+
+    Recovery (review F2): when a stream that was running fails or stops
+    delivering blocks for `stall_s`, the supervisor closes it, re-initialises
+    PortAudio, finds the device again by name (its index can change after a
+    USB re-plug) and reopens it, retrying every `max_backoff_s` at most. The
+    ring keeps its sample clock and marks the join (`discontinuity_idx`), so
+    consumers can reset any streaming state. If the device never returns, the
+    runtime's health check exits the process after its grace period.
     """
 
     def __init__(
@@ -257,10 +289,20 @@ class AudioCapture:
         blocksize: int = 1024,
         ring_seconds: float = 4.0,
         on_block: Callable[[np.ndarray, int], None] | None = None,
+        *,
+        reinit_on_error: bool = True,
+        stall_s: float = 2.0,
+        max_backoff_s: float = 2.0,
     ):
         self.sample_rate = sample_rate
         self.channels = channels
         self.device = resolve_device(device)
+        # What to look the device up by after a re-plug: the name the caller
+        # gave, or the opened device's name without its ALSA card number.
+        self._device_key = self._reopen_key(device, self.device)
+        self.reinit_on_error = bool(reinit_on_error)
+        self.stall_s = float(stall_s)
+        self.max_backoff_s = max(0.1, float(max_backoff_s))
         self.blocksize = blocksize
         self.ring = RingBuffer(int(ring_seconds * sample_rate), channels=channels)
         self._on_block = on_block
@@ -271,7 +313,7 @@ class AudioCapture:
         self._first_error = ""
         self._supervisor: threading.Thread | None = None
 
-        self.stats = {"xruns": 0, "blocks": 0, "reconnects": 0}
+        self.stats = {"xruns": 0, "blocks": 0, "reconnects": 0, "reinits": 0}
         # Stream health, for callers that have no terminal to watch. Without
         # this a stream that never opens is indistinguishable from a silent room.
         self.state = "idle"          # idle | starting | running | reconnecting
@@ -310,6 +352,33 @@ class AudioCapture:
             self._supervisor.join(timeout=2.0)
 
     # ---- internals ----------------------------------------------------
+
+    @staticmethod
+    def _reopen_key(spec: str | int, index: int) -> str | int:
+        if isinstance(spec, str) and spec != "default":
+            try:
+                int(spec)
+            except ValueError:
+                return spec
+        if spec == "default":
+            return "default"
+        try:
+            return stable_device_name(_sd().query_devices(index)["name"]) or index
+        except Exception:  # noqa: BLE001 — fall back to the index we have
+            return index
+
+    def _refresh_device(self) -> None:
+        """Re-scan PortAudio and look the device up again (review F2)."""
+        if not self.reinit_on_error:
+            return
+        reinitialize_portaudio()
+        self.stats["reinits"] += 1
+        index = resolve_device(self._device_key)
+        if index != self.device:
+            log.warning(
+                "audio device %r is now index %s (was %s)", self._device_key, index, self.device,
+            )
+        self.device = index
 
     def _audio_callback(self, indata: np.ndarray, frames: int, time_info, status):
         _ = time_info
@@ -359,31 +428,52 @@ class AudioCapture:
         sd = _sd()
         backoff = 0.5
         opened_once = False
+        needs_refresh = False
         while not self._stop.is_set():
             try:
                 self.state = "starting"
+                if needs_refresh:
+                    self._refresh_device()
                 self._stream = self._open_stream()
-                self._stream.start()
                 if opened_once:
                     # Coming back from a dropout. The buffer keeps its sample
                     # clock across the gap, so mark where the join is: audio
                     # either side of it is adjacent in the ring but seconds
                     # apart in time, and a clip spanning it would have a step
-                    # in the middle.
+                    # in the middle. Marked before start() so no new block can
+                    # land ahead of the mark.
                     self.ring.mark_discontinuity()
+                self._stream.start()
+                if opened_once:
                     self.stats["reconnects"] += 1
                 opened_once = True
                 self.state = "running"
                 self.last_error = ""
                 self._started.set()
                 backoff = 0.5
+                last_blocks = self.stats["blocks"]
+                last_progress = time.monotonic()
                 while not self._stop.is_set():
                     if not self._stream.active:
                         raise sd.PortAudioError("stream became inactive")
-                    time.sleep(0.5)
+                    # An unplugged ALSA device can leave the stream "active"
+                    # with no callbacks at all; treat silence from PortAudio
+                    # itself (not a quiet room) as a failure.
+                    now = time.monotonic()
+                    if self.stats["blocks"] != last_blocks:
+                        last_blocks = self.stats["blocks"]
+                        last_progress = now
+                    elif self.stall_s > 0 and now - last_progress > self.stall_s:
+                        raise sd.PortAudioError(
+                            f"no audio blocks for {now - last_progress:.1f} s"
+                        )
+                    time.sleep(min(0.5, max(0.05, self.stall_s / 4)))
             except Exception as exc:  # noqa: BLE001
                 if self._stop.is_set():
                     break
+                # Every retry after a failure rescans the devices first, so a
+                # re-plugged interface is found under its new index.
+                needs_refresh = True
                 log.warning("Audio stream error: %s — reconnecting in %.1fs", exc, backoff)
                 self.state = "reconnecting"
                 self.last_error = f"{type(exc).__name__}: {exc}"
@@ -395,6 +485,6 @@ class AudioCapture:
                 except Exception:  # noqa: BLE001
                     pass
                 self._stream = None
-                time.sleep(backoff)
-                backoff = min(backoff * 2.0, 10.0)
+                self._stop.wait(backoff)
+                backoff = min(backoff * 2.0, self.max_backoff_s)
         self.state = "idle"

@@ -17,8 +17,9 @@ What "alive" means:
 * the loop's heartbeat is recent. The loop updates it on every iteration, even
   when onset gating scores nothing in a quiet room, so silence is not a stall;
 * the audio stream delivers blocks. A stream that is reconnecting is given
-  ``reconnect_grace_s`` before the process exits; a restart re-initialises
-  PortAudio, which an in-process reopen of a stale device index cannot.
+  ``reconnect_grace_s`` to come back: the capture supervisor re-initialises
+  PortAudio and finds the device again by name (review F2). If it does not
+  return in time the process exits, so systemd restarts it cleanly.
 """
 
 from __future__ import annotations
