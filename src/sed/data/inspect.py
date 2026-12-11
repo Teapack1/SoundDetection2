@@ -9065,6 +9065,7 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
               <label class="infer-check"><input id="train-infer-mine" type="checkbox"> mine detections</label>
               <label class="infer-check"><input id="train-infer-artnet" type="checkbox"> ArtNet output</label>
             </div>
+            <div id="train-infer-decision-warnings"></div>
             <h4>Trigger targets</h4>
             <div class="infer-targets" id="train-infer-targets"></div>
             <h4 data-tip="Role decides what a class does at decision time: target fires, suppressor competes for the window but never fires (a hard-negative class), negative never competes and only vetoes the window (like _negative). Mining is independent of role — any class, including negative/suppressor ones, can be captured for review at its own confidence.">Class roles &amp; mining</h4>
@@ -26154,7 +26155,12 @@ function renderInferenceTargets(d) {
     box.innerHTML = rows.map(r => {
         const checked = active.has(r.class) ? " checked" : "";
         const mine = r.mine ? " · mine" : "";
-        return "<label class=\"infer-target-pill\"><input type=\"checkbox\" value=\"" + trainEsc(r.class) + "\"" + checked + "> " + trainEsc(r.class) + "<span>" + trainEsc(mine) + "</span></label>";
+        // Review F7: the threshold this class fires at, and where it comes from.
+        const thr = r.threshold == null ? "" : " · " + Number(r.threshold).toFixed(2)
+            + (r.threshold_source ? " (" + r.threshold_source + ")" : "");
+        const tip = (r.calibrated_threshold != null && r.threshold_source !== "bundle calibrated")
+            ? " title=\"" + trainEsc("calibrated " + Number(r.calibrated_threshold).toFixed(2)) + "\"" : "";
+        return "<label class=\"infer-target-pill\"" + tip + "><input type=\"checkbox\" value=\"" + trainEsc(r.class) + "\"" + checked + "> " + trainEsc(r.class) + "<span>" + trainEsc(thr + mine) + "</span></label>";
     }).join("");
     box.querySelectorAll("input").forEach(cb => cb.addEventListener("change", () => {
         INFER_TARGETS = inferSelectedTargets();
@@ -26300,7 +26306,22 @@ function onInferMinDbfsOffChange() {
     updateInferenceRunSummary();
 }
 
+// Review F7/F8: what the runtime and `sed check deploy` would warn about,
+// shown before Start. The trigger-mode check also follows the Sliding/Onset
+// toggle, which is not saved until inference starts.
+function renderInferenceDecisionWarnings() {
+    const box = trainEl("infer-decision-warnings"); if (!box) return;
+    const d = INFER_SETTINGS || {};
+    const inf = d.inference || {};
+    const warnings = (d.decision_warnings || []).filter(w => !String(w).startsWith("Inference will refuse to start"));
+    if (!INFER_ONSET_ENABLED && inf.smoothing_enabled) {
+        warnings.unshift("Sliding trigger with smoothing on cannot fire on a short event, so inference will refuse to start. Choose Onset, or set [inference] smoothing_enabled = false.");
+    }
+    box.innerHTML = warnings.map(w => "<div class=\"infer-warning\">" + trainEsc(w) + "</div>").join("");
+}
+
 function updateInferenceRunSummary() {
+    renderInferenceDecisionWarnings();
     const el = trainEl("infer-run-summary"); if (!el) return;
     const bits = [];
     bits.push("channels " + inferDraftChannels().join(","));

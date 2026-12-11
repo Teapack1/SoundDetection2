@@ -793,6 +793,79 @@ def test_inference_settings_endpoint_reports_runtime_controls(tmp_path, monkeypa
         httpd.shutdown()
 
 
+def test_inference_settings_report_threshold_sources_and_decision_warnings(tmp_path, monkeypatch):
+    """Reviews F7/F8: the UI gets the same warnings as `sed check deploy`."""
+    _patch_project_and_library_dirs(tmp_path, monkeypatch)
+    _fake_sounddevice(monkeypatch, include_umc=True, default_index=0)
+    layout = ProjectLayout("p")
+    layout.create()
+    _write_inference_project_config(layout, active="run-exported")
+    text = layout.config_toml.read_text(encoding="utf-8")
+    layout.config_toml.write_text(text.replace(
+        'multi_mic_mode = "best"\n',
+        'multi_mic_mode = "best"\nonset_gating_enabled = false\nsmoothing_enabled = true\n',
+    ), encoding="utf-8")
+    model_dir = _seed_inference_bundle(layout, "run-exported", exported=True)
+    tc_path = model_dir / "training_config.json"
+    tc = json.loads(tc_path.read_text(encoding="utf-8"))
+    tc["thresholds"] = {"cheers_loud": 0.93}
+    tc_path.write_text(json.dumps(tc), encoding="utf-8")
+
+    from sed.config import load_config
+    from sed.data.inspect_server import _inference_settings_payload
+
+    payload = _inference_settings_payload("p", layout, load_config("p"))
+    assert payload["ok"] is True, payload
+    row = next(r for r in payload["target_rows"] if r["class"] == "cheers_loud")
+    assert row["threshold"] == 0.6
+    assert row["threshold_source"] == "edge override"
+    assert row["calibrated_threshold"] == 0.93
+    [src] = payload["threshold_sources"]
+    assert src["class_name"] == "cheers_loud"
+    assert src["overrides_calibration"] is True
+    assert "bundle calibrated 0.93" in src["text"]
+    warnings = payload["decision_warnings"]
+    assert any(w.startswith("Inference will refuse to start:") for w in warnings), warnings
+    assert any(
+        "cheers_loud: threshold 0.60 comes from the edge override" in w
+        and "calibrated 0.93" in w
+        and "[targets].cheers_loud" in w
+        for w in warnings
+    ), warnings
+
+
+def test_inference_settings_have_no_decision_warnings_for_default_setup(tmp_path, monkeypatch):
+    _patch_project_and_library_dirs(tmp_path, monkeypatch)
+    _fake_sounddevice(monkeypatch, include_umc=True, default_index=0)
+    layout = ProjectLayout("p")
+    layout.create()
+    _write_inference_project_config(layout, active="run-exported")
+    _seed_inference_bundle(layout, "run-exported", exported=True)
+
+    from sed.config import load_config
+    from sed.data.inspect_server import _inference_settings_payload
+
+    payload = _inference_settings_payload("p", layout, load_config("p"))
+    row = next(r for r in payload["target_rows"] if r["class"] == "cheers_loud")
+    # An edge threshold with nothing calibrated to hide is not a warning.
+    assert row["threshold_source"] == "edge override"
+    assert row["calibrated_threshold"] is None
+    assert payload["decision_warnings"] == []
+
+
+def test_inference_ui_renders_decision_warnings():
+    """The Inference panel shows the server's decision warnings and each
+    target's threshold source (reviews F7/F8)."""
+    html_source = Path("src/sed/data/inspect.py").read_text(encoding="utf-8")
+    for marker in [
+        'id="train-infer-decision-warnings"',
+        "function renderInferenceDecisionWarnings()",
+        "decision_warnings",
+        "r.threshold_source",
+    ]:
+        assert marker in html_source, marker
+
+
 def test_inference_rejects_single_mode_with_multiple_channels(tmp_path, monkeypatch):
     _patch_project_and_library_dirs(tmp_path, monkeypatch)
     _fake_sounddevice(monkeypatch, include_umc=True, default_index=0)

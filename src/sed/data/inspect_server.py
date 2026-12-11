@@ -39,6 +39,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from sed.config import (
+    THRESHOLD_SOURCE_EDGE,
     Config,
     ProjectLayout,
     effective_split_test_enabled,
@@ -2126,6 +2127,45 @@ def _inference_mining_classes(cfg: Config, active_targets: set[str], enabled: bo
     return flagged or {c for c in active_targets if c in known}
 
 
+def _threshold_sources(project_id: str, cfg: Config) -> list:
+    """Threshold provenance for the UI (review F7); empty if it cannot be read."""
+    from sed.config import edge_threshold_classes, threshold_provenance
+
+    try:
+        return threshold_provenance(
+            cfg, edge_threshold_classes=edge_threshold_classes(project_id),
+        )
+    except Exception:  # noqa: BLE001 — display-only; the runtime logs its own
+        log.debug("threshold provenance failed", exc_info=True)
+        return []
+
+
+def _decision_warnings(cfg: Config, sources: list) -> list[str]:
+    """Problems with the decision settings, shown above the inference controls.
+
+    The same checks the runtime and `sed check deploy` make (reviews F7, F8),
+    so the UI says before Start what the CLI would say after it.
+    """
+    out: list[str] = []
+    problem = cfg.inference.trigger_mode_problem()
+    if problem is not None:
+        out.append(f"Inference will refuse to start: {problem}")
+    for t in sources:
+        if not t.overrides_calibration:
+            continue
+        text = (
+            f"{t.class_name}: threshold {t.value:.2f} comes from the {t.source} and "
+            f"hides the model's calibrated {t.calibrated:.2f}."
+        )
+        if t.source == THRESHOLD_SOURCE_EDGE:
+            text += (
+                f" Remove `threshold` from [targets].{t.class_name} in config.toml "
+                "to use the calibrated value."
+            )
+        out.append(text)
+    return out
+
+
 def _inference_settings_payload(
     project_id: str,
     layout: ProjectLayout,
@@ -2169,6 +2209,8 @@ def _inference_settings_payload(
     thresholds = runtime_cfg.effective_thresholds(classes)
     roles = runtime_cfg.class_roles(classes)
     vetoes = runtime_cfg.class_vetoes(classes)
+    threshold_sources = _threshold_sources(project_id, runtime_cfg)
+    source_by_class = {t.class_name: t for t in threshold_sources}
     return {
         "ok": True,
         "model": model,
@@ -2187,6 +2229,14 @@ def _inference_settings_payload(
                 "mine": cls in runtime_cfg.mining_classes(),
                 "mine_threshold": runtime_cfg.mine_threshold(cls),
                 "threshold": thresholds.get(cls),
+                # Review F7: where the threshold comes from, and the calibrated
+                # value it may hide.
+                "threshold_source": (
+                    source_by_class[cls].source if cls in source_by_class else None
+                ),
+                "calibrated_threshold": (
+                    source_by_class[cls].calibrated if cls in source_by_class else None
+                ),
                 # Kept for older frontend builds; prefer "role".
                 "negative": roles.get(cls) == "negative",
                 "role": roles.get(cls),
@@ -2194,6 +2244,15 @@ def _inference_settings_payload(
             }
             for cls in classes
         ],
+        "threshold_sources": [
+            {
+                **t.model_dump(),
+                "overrides_calibration": t.overrides_calibration,
+                "text": t.describe(),
+            }
+            for t in threshold_sources
+        ],
+        "decision_warnings": _decision_warnings(runtime_cfg, threshold_sources),
         "inference": {
             "channels": selected_channels,
             "multi_mic_mode": mode,
