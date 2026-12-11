@@ -280,53 +280,23 @@ def test_fixed_threshold_metrics_without_negative_clips_are_finite():
     assert fp_per_1000.item() == 0.0
 
 
-def test_best_val_checkpoint_uses_false_positive_lexicographic_policy(tmp_path):
-    from sed.train.lit_module import VAL_FIXED_FP_KEY, VAL_FIXED_RECALL_KEY
+def test_best_val_checkpoint_selects_on_the_operating_curve_score(tmp_path):
+    from sed.train.lit_module import VAL_SELECTION_KEY
 
-    def metrics(recall, fp, ap, loss):
-        return {
-            VAL_FIXED_RECALL_KEY: recall,
-            VAL_FIXED_FP_KEY: fp,
-            "val/ap_macro_targets": ap,
-            "val/loss": loss,
-        }
+    def metrics(score, ap, loss):
+        return {VAL_SELECTION_KEY: score, "val/ap_macro_targets": ap, "val/loss": loss}
 
     cb = BestValCheckpoint(tmp_path)
-    below_floor = metrics(0.94, 0.0, 0.99, 0.1)
-    eligible = metrics(0.95, 20.0, 0.80, 0.4)
-    assert cb._is_better_supervised(below_floor) is True
-    cb.best_selection_metrics = below_floor
-    # Reaching the recall floor always beats an ineligible epoch.
-    assert cb._is_better_supervised(eligible) is True
-    cb.best_selection_metrics = eligible
-    # Once eligible, higher recall does not compensate for more false triggers.
-    assert cb._is_better_supervised(metrics(0.99, 30.0, 0.99, 0.1)) is False
-    assert cb._is_better_supervised(metrics(0.95, 10.0, 0.70, 0.8)) is True
-    cb.best_selection_metrics = metrics(0.95, 10.0, 0.70, 0.8)
-    # Equal false-trigger rates break on AP, then loss.
-    assert cb._is_better_supervised(metrics(0.95, 10.0, 0.80, 0.9)) is True
-    cb.best_selection_metrics = metrics(0.95, 10.0, 0.80, 0.9)
-    assert cb._is_better_supervised(metrics(0.95, 10.0, 0.80, 0.7)) is True
-
-
-def test_best_val_checkpoint_fallback_prioritizes_recall_before_false_positives(tmp_path):
-    from sed.train.lit_module import VAL_FIXED_FP_KEY, VAL_FIXED_RECALL_KEY
-
-    cb = BestValCheckpoint(tmp_path)
-    cb.best_selection_metrics = {
-        VAL_FIXED_RECALL_KEY: 0.90,
-        VAL_FIXED_FP_KEY: 0.0,
-        "val/ap_macro_targets": 0.99,
-        "val/loss": 0.1,
-    }
-    candidate = {
-        VAL_FIXED_RECALL_KEY: 0.94,
-        VAL_FIXED_FP_KEY: 100.0,
-        "val/ap_macro_targets": 0.50,
-        "val/loss": 1.0,
-    }
-
-    assert cb._is_better_supervised(candidate) is True
+    assert cb._is_better_supervised(metrics(0.6, 0.99, 0.1)) is True
+    cb.best_selection_metrics = metrics(0.6, 0.99, 0.1)
+    # A better operating curve wins even with worse AP and loss.
+    assert cb._is_better_supervised(metrics(0.8, 0.70, 0.9)) is True
+    cb.best_selection_metrics = metrics(0.8, 0.70, 0.9)
+    # Equal score breaks on AP, then loss.
+    assert cb._is_better_supervised(metrics(0.8, 0.75, 0.9)) is True
+    cb.best_selection_metrics = metrics(0.8, 0.75, 0.9)
+    assert cb._is_better_supervised(metrics(0.8, 0.75, 0.5)) is True
+    assert cb._is_better_supervised(metrics(0.79, 0.99, 0.1)) is False
 
 
 def test_best_val_checkpoint_loss_mode_tie_breaks_on_accuracy(tmp_path):
@@ -368,7 +338,7 @@ def test_graceful_stop_callback_stops_after_epoch_without_validation(tmp_path):
     assert cb.triggered is True
 
 
-def test_mixup_batch_convex_combines_inputs_and_targets():
+def test_mixup_batch_convex_combines_inputs_and_keeps_hard_presence_labels():
     import torch
 
     from sed.train.lit_module import mixup_batch
@@ -377,12 +347,11 @@ def test_mixup_batch_convex_combines_inputs_and_targets():
     x = torch.stack([torch.zeros(1, 4, 4), torch.ones(1, 4, 4)])
     y = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
 
-    mx, my = mixup_batch(x, y, alpha=0.3)
+    mx, my = mixup_batch(x, y, alpha=0.3, negative_indices=[0])
 
     assert mx.shape == x.shape and my.shape == y.shape
-    # one-hot rows stay a distribution after mixing
-    assert torch.allclose(my.sum(dim=1), torch.ones(2))
-    assert ((my >= 0) & (my <= 1)).all()
+    # labels say what is present: hard 0/1, never a fraction of a class
+    assert set(my.unique().tolist()) <= {0.0, 1.0}
     # inputs are convex combinations of the two originals
     assert ((mx >= 0) & (mx <= 1)).all()
 
@@ -434,7 +403,7 @@ def test_legacy_categorical_crossentropy_builds_cross_entropy_loss():
     assert isinstance(module.loss_fn, nn.CrossEntropyLoss)
 
 
-@pytest.mark.parametrize("loss_name", ["cross_entropy", "bce_logits", "asymmetric_focal"])
+@pytest.mark.parametrize("loss_name", ["cross_entropy", "bce_logits"])
 def test_supervised_losses_keep_all_one_class_weight_buffers(loss_name):
     """Class frequency is corrected once by the sampler, not again by loss."""
     import torch
@@ -448,16 +417,14 @@ def test_supervised_losses_keep_all_one_class_weight_buffers(loss_name):
 
     if loss_name == "cross_entropy":
         weights = module.loss_fn.weight
-    elif loss_name == "bce_logits":
-        weights = module.loss_fn.pos_weight
     else:
-        weights = module.loss_fn.class_weights
+        weights = module.loss_fn.pos_weight
     assert torch.equal(weights, torch.ones(3))
 
 
-def test_mixup_is_not_applied_to_asymmetric_focal_loss(monkeypatch):
-    """AsymmetricFocalLoss hard-thresholds targets at 0.5, so soft mixed labels
-    would flip its focusing direction — mixup must stay gated to bce_logits."""
+def test_mixup_applies_to_hard_label_objectives_but_not_cross_entropy(monkeypatch):
+    """Presence labels stay hard 0/1, so BCE and ASL both consume them;
+    single-label CE cannot express two present classes and is not mixed."""
     import torch
 
     from sed.train import lit_module as lm
@@ -466,25 +433,22 @@ def test_mixup_is_not_applied_to_asymmetric_focal_loss(monkeypatch):
     real_mixup = lm.mixup_batch
     monkeypatch.setattr(
         lm, "mixup_batch",
-        lambda x, y, a: (calls.append("hit"), real_mixup(x, y, a))[1],
+        lambda x, y, a, **kw: (calls.append("hit"), real_mixup(x, y, a, **kw))[1],
     )
 
     torch.manual_seed(0)
     batch = (torch.randn(4, 1, 128, 41), torch.eye(2).repeat(2, 1))
+    for loss in ("asymmetric_focal", "bce_logits"):
+        cfg = _tiny_module_cfg(loss)
+        cfg.training.mixup_alpha = 0.3
+        module = lm.SedLitModule(cfg, ["_negative", "glass"])
+        assert module._mixup_active
+        assert torch.isfinite(module.training_step(batch, 0))
+    assert calls == ["hit", "hit"]
 
-    cfg = _tiny_module_cfg("asymmetric_focal")
+    cfg = _tiny_module_cfg("cross_entropy")
     cfg.training.mixup_alpha = 0.3
-    focal = lm.SedLitModule(cfg, ["_negative", "glass"])
-    assert not focal._mixup_active
-    assert torch.isfinite(focal.training_step(batch, 0))
-    assert calls == []
-
-    cfg = _tiny_module_cfg("bce_logits")
-    cfg.training.mixup_alpha = 0.3
-    bce = lm.SedLitModule(cfg, ["_negative", "glass"])
-    assert bce._mixup_active
-    assert torch.isfinite(bce.training_step(batch, 0))
-    assert calls == ["hit"]
+    assert not lm.SedLitModule(cfg, ["_negative", "glass"])._mixup_active
 
 
 def test_optimizer_excludes_norm_and_bias_from_weight_decay():
@@ -506,15 +470,16 @@ def test_optimizer_excludes_norm_and_bias_from_weight_decay():
     assert seen == len(list(module.model.parameters())) > 0
 
 
-def test_focal_loss_config_default_matches_class_default():
+def test_asymmetric_loss_config_default_matches_class_default():
     from sed.config import Config
-    from sed.train.model import AsymmetricFocalLoss
+    from sed.train.model import AsymmetricLoss
     import inspect
 
-    sig = inspect.signature(AsymmetricFocalLoss.__init__)
+    sig = inspect.signature(AsymmetricLoss.__init__)
     cfg = Config.model_validate({"dataset": {"target_classes": ["a"]}})
     assert sig.parameters["gamma_neg"].default == cfg.training.focal_gamma_neg
     assert sig.parameters["gamma_pos"].default == cfg.training.focal_gamma_pos
+    assert sig.parameters["clip"].default == cfg.training.focal_clip
 
 
 def test_semantic_checkpoint_path_uses_best_epoch(tmp_path):

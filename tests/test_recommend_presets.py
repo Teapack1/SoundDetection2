@@ -343,9 +343,9 @@ def test_small_transfer_freezes_batchnorm_on_stage_aware_depths():
             n_stages=n_stages, n_groups=15,
         )["values"]
         assert v["freeze_batchnorm"] is True, n_stages
-        # Frozen BN ships the parent's running statistics under adapted weights;
-        # the post-fit pass is what makes that deployable.
-        assert v["bn_recalibrate"] is True, n_stages
+        # Review F5: the adapted layers were fitted against the frozen
+        # statistics, so recalibrating them afterwards is never recommended.
+        assert v["bn_recalibrate"] is False, n_stages
 
     # Enough data and a full-depth adaptation: BN re-learns honestly.
     big = recommend_hparams(
@@ -536,7 +536,8 @@ def test_presets_configure_after_training_evaluation():
     venue = preset_hparams("venue_finetune", pretrained=True, **common)["values"]
     assert venue["auto_test"] is True
     assert venue["calibrate_thresholds"] is True
-    assert venue["bn_recalibrate"] is True
+    assert venue["freeze_batchnorm"] is True
+    assert venue["bn_recalibrate"] is False  # review F5: never with frozen BN
     assert venue["calibrate_after"] is True
 
     domain = preset_hparams("domain_pretrain", pretrained=True, **common)["values"]

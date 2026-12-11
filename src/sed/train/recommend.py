@@ -452,13 +452,18 @@ def recommend_hparams(
     # measured on convex blends that never occur at inference. Both leave the
     # deployed model normalizing with the wrong constants, and both are repaired
     # by the same post-fit pass — so recommend it exactly when one of them holds.
-    values["bn_recalibrate"] = bool(values["freeze_batchnorm"] or float(values["mixup_alpha"]) > 0)
+    # Frozen BN is never recalibrated: the trainable layers were fitted against
+    # the frozen statistics, and re-measuring them afterwards halved test AP on
+    # the stored fine-tunes (review F5). Training refuses the combination.
+    values["bn_recalibrate"] = bool(
+        not values["freeze_batchnorm"] and float(values["mixup_alpha"]) > 0
+    )
     reasons["bn_recalibrate"] = (
-        "BatchNorm was frozen, so its running statistics still describe the parent's "
-        "data — re-measure them on this project before export"
-        if values["freeze_batchnorm"] and float(values["mixup_alpha"]) <= 0 else
+        "BatchNorm stays frozen and the layers above were fitted against those "
+        "statistics — re-measuring them after the fit breaks that match"
+        if values["freeze_batchnorm"] else
         "mixup trains on convex blends the deployed model never sees — re-measure "
-        "BatchNorm on un-mixed clips before export"
+        "BatchNorm on un-mixed clips before export (kept only if validation agrees)"
         if float(values["mixup_alpha"]) > 0 else
         "BatchNorm learned its statistics on this data already"
     )
@@ -532,7 +537,7 @@ def recommend_hparams(
             "specaugment_freq_mask": 4,
             "specaugment_time_mask": 4,
             "mixup_alpha": 0.0,
-            "bn_recalibrate": True,
+            "bn_recalibrate": False,
         })
         reasons.update({
             "fine_tune_policy": "small parent transfer: train the last 2 of 9 encoder stages",
@@ -550,7 +555,7 @@ def recommend_hparams(
             "specaugment_freq_mask": "light four-band masking preserves material resonances",
             "specaugment_time_mask": "light four-frame masking preserves the transient envelope",
             "mixup_alpha": "off for small-set material discrimination",
-            "bn_recalibrate": "parent BatchNorm statistics were kept frozen — re-measure them on this venue before export",
+            "bn_recalibrate": "BatchNorm stays frozen; the trained stages were fitted against those statistics",
         })
 
     return {"values": values, "reasons": reasons}
@@ -587,10 +592,10 @@ def _apply_preset_profile(
         _put(rec, "auto_test", True, "score the frozen test so the run lands comparable in Runs & compare")
         _put(rec, "calibrate_thresholds", True,
              "score the calibrated decision layer, not a one-size threshold — small fine-tunes shift probability scales")
-        _put(rec, "bn_recalibrate", True,
-             "frozen-BN fine-tunes deploy better with running stats re-measured on venue data")
+        _put(rec, "bn_recalibrate", False,
+             "BatchNorm stays frozen; the adapted layers were fitted against those statistics")
         _put(rec, "calibrate_after", True,
-             "deployment step: sweep thresholds on venue negatives to the target FP/h")
+             "deployment step: sweep thresholds on venue negatives to the false-fire budget per 1000 clips")
         return
 
     if preset_id == "venue_probe" and has_weights:

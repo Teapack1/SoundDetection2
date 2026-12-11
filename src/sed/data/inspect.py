@@ -1756,13 +1756,13 @@ def _gather_review_clips(
     try:
         from sed.data.compose import (
             _library_clips_for_class,
-            ensure_auto_mined_negative_rules,
             load_dataset_selection,
+            remove_auto_mined_negative_rules,
         )
         from sed.data.library import DERIVED_CATEGORY
 
         selection = load_dataset_selection(layout)
-        selection, _ = ensure_auto_mined_negative_rules(cfg, layout, selection, write=True)
+        selection, _ = remove_auto_mined_negative_rules(cfg, layout, selection, write=False)
         for target_class in cfg.model.classes:
             for clip in _library_clips_for_class(
                 cfg,
@@ -6762,9 +6762,9 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
         <dd>The confidence a class must reach to count as detected. Calibration fits that
           number per class on validation data. It changes the decision layer, never the
           weights.</dd>
-        <dt>FP/hour</dt>
-        <dd>False triggers per hour of background audio — the deployment-facing cost of a
-          threshold. Lower is stricter and usually costs recall.</dd>
+        <dt>FP/1000</dt>
+        <dd>False fires per 1000 non-target clips (background and near-miss) — the
+          deployment-facing cost of a threshold. Lower is stricter and usually costs recall.</dd>
         <dt>bench vs deployed scoring</dt>
         <dd><b>Bench</b> scores every run at one shared fixed threshold, so architectures are
           compared like for like. <b>Deployed</b> scores each run at its own calibrated
@@ -6914,7 +6914,7 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
         <dt>BatchNorm statistics refresh</dt>
         <dd>Runs clean training batches through a completed model to update only BatchNorm running means and
           variances. It changes saved normalization statistics, not learned weights or decision thresholds.</dd>
-        <dt>FP/hour deployment calibration</dt>
+        <dt>FP/1000 deployment calibration</dt>
         <dd>Sweeps runtime thresholds on background audio to meet a false-trigger target. Unlike validation
           threshold fitting, it optimizes a deployment constraint and writes runtime settings.</dd>
         <dt>OpenVINO</dt>
@@ -8321,7 +8321,7 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
               <br><b>BYOL</b> — shapes the encoder on unlabelled audio, then needs a supervised run
               to get a classifier. Use it when you have far more raw venue audio than labels. It
               does not replace labelled validation or test clips.
-              <br><b>Deployment targets are separate.</b> FP/hour and recall are set by calibrating
+              <br><b>Deployment targets are separate.</b> FP/1000 and recall are set by calibrating
               thresholds after training, not by training deeper.
             </div>
           </details>
@@ -8607,7 +8607,7 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
           </details>
           <div class="field-hint" id="train-dataset-detail"></div>
           <div class="library-filters train-split-config">
-            <label data-tip="Fraction of each class held out for validation. Whole recording sessions stay together whenever a class has independent groups. If a class has only one session, a deterministic contiguous fallback represents it on both sides and the class warning below flags that session sharing. Split live from train.csv at train start, seeded by the training seed below — not composed ahead of time.">val %
+            <label data-tip="Fraction of each class held out for validation. Whole recording sessions stay together whenever a class has independent groups. If a class has only one session, a deterministic contiguous fallback represents it on both sides and the class warning below flags that session sharing. Split live from train.csv at train start, seeded by [dataset] split_seed (independent of the training seed, so seed replicates share one validation split) — not composed ahead of time.">val %
               <input id="train-val_fraction_pct" type="number" step="1" min="0" max="89"></label>
             <span class="field-hint" id="train-val-fraction-preview"></span>
             <button type="button" class="btn-sm" id="train-val-fraction-save">Save</button>
@@ -24301,20 +24301,21 @@ function renderRunLineage(chain) {
     el.innerHTML = html + "</div>";
 }
 
-// Detail-only deployment-safety line from the validation metrics that drove
-// checkpoint selection: recall at 0.9 (rare events caught) and false triggers
-// per 1000 negative clips (the false-alarm cost). Never shown in the overview.
+// Detail-only line: the validation score that selected the checkpoint (and
+// stopped training), plus the fixed-0.9 recall / false-trigger diagnostics.
 function renderDetailValSafety(stats) {
     const el = trainEl("detail-val-safety");
     if (!el) return;
+    const score = stats.selected_val_selection_score;
     const recall = stats.selected_val_recall_macro_targets_at_0_9;
     const fp1k = stats.selected_val_positive_triggers_per_1000_negatives_at_0_9;
-    if (recall == null && fp1k == null) { el.innerHTML = ""; return; }
+    if (score == null && recall == null && fp1k == null) { el.innerHTML = ""; return; }
     const bits = [];
+    if (score != null) bits.push("selection score <b>" + trainFmt(score) + "</b>");
     if (recall != null) bits.push("recall @0.9 <b>" + trainFmt(recall) + "</b>");
-    if (fp1k != null) bits.push("false triggers <b>" + Number(fp1k).toFixed(0) + "</b> /1k neg");
-    el.innerHTML = "<span data-tip=\"Validation-split deployment safety at threshold 0.9 — the metrics that drove checkpoint selection: how many rare target events were caught, and how often background wrongly fired. These are validation numbers; the frozen-test false-fire count is in the Frozen test block below.\">"
-        + "selection @0.9: " + bits.join(" · ") + "</span>";
+    if (fp1k != null) bits.push("false triggers @0.9 <b>" + Number(fp1k).toFixed(0) + "</b> /1k");
+    el.innerHTML = "<span data-tip=\"Selection score: partial area under the validation curve of macro recall (each firing class detected AND named correctly) vs false fires per 1000 non-target clips (negatives and suppressor near-misses), over the false-alarm band the validation negatives can resolve. It chose the checkpoint and drove early stopping. The @0.9 numbers are diagnostics at one fixed threshold.\">"
+        + "validation: " + bits.join(" · ") + "</span>";
 }
 
 function runClassBalanceLabel(config) {
@@ -24481,7 +24482,7 @@ const RUN_PARAM_SPEC = [
           get: r => runCfgVal(r.config, "training.calibrate_thresholds") },
         { label: "BatchNorm recalibration", optional: true, tip: "Re-estimated BatchNorm running statistics from training batches after fitting, overriding the checkpoint's original running stats.",
           get: r => r.stats.bn_recalibrated || (runCfgVal(r.config, "training.bn_recalibrate") ? { requested: true } : null),
-          fmt: v => v.bn_layers != null ? ("yes — " + v.bn_layers + " layers, " + v.batches + " batches (" + v.samples + " samples)") : "requested (no outcome recorded)" },
+          fmt: v => v.applied === false ? ("not applied — " + (v.skipped || v.rejected || v.error || "no reason recorded")) : v.bn_layers != null ? ("yes — " + v.bn_layers + " layers, " + v.batches + " batches (" + v.samples + " samples)") : "requested (no outcome recorded)" },
         { label: "post-training rules", optional: true, tip: "Decision rules the frozen test was scored under when training finished — the same rules Batch evaluate offers, so these runs need no re-scoring to be comparable.",
           get: r => { const v = runCfgVal(r.config, "training.auto_test_rules"); return (Array.isArray(v) && v.length) ? v : null; },
           fmt: v => v.map(id => { const [k, p] = String(id).split("@"); return ruleLabelFor(k, p ? parseFloat(p) : null); }).join(" · ") },
@@ -25075,6 +25076,9 @@ function compareMetricRows(runs) {
         get: r => r.metrics ? r.metrics.val_ap : null });
     rows.push({ label: "val F1 (best)", best: "max", get: r => r.metrics ? r.metrics.val_f1 : null });
     rows.push({ label: "val loss @ selection", best: "min", get: stat("selected_val_loss") });
+    rows.push({ label: "val selection score", best: "max",
+        tip: "The checkpoint-selection and early-stopping metric: band-pAUC of macro recall (correct class) vs false fires per 1000 non-target val clips.",
+        get: stat("selected_val_selection_score") });
     rows.push({ label: "val R @0.9", best: "max",
         tip: "Macro target recall on val at a fixed 0.90 — the same gate as the frozen test's '≥ 0.90' rule, so a big val→test drop means the run does not generalise.",
         get: stat("selected_val_recall_macro_targets_at_0_9") });

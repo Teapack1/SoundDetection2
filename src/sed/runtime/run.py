@@ -27,13 +27,17 @@ from rich.table import Table
 from sed.config import (
     Config,
     ProjectLayout,
+    ThresholdProvenance,
+    edge_threshold_classes,
     load_config_for_inference,
     resolve_active_model_dir,
+    threshold_provenance,
 )
-from sed.lighting.artnet import ArtnetController, trigger_to_target
+from sed.lighting.artnet import ArtnetController
+from sed.runtime.health import RuntimeHealth
 from sed.runtime.infer import RealtimeInference, RuntimeDetection
 from sed.runtime.manifest import resolve_runtime_artifact
-from sed.runtime.mining import DetectionMiner
+from sed.runtime.mining import BackgroundMiner, DetectionMiner
 from sed.runtime.smooth import TriggerEvent
 from sed.runtime.trigger import EventPublisher
 from sed.train.objective import probability_mode
@@ -305,6 +309,7 @@ def run(
     mine_detections: bool | None = None,
     min_dbfs: float | None = None,
     device: str | None = None,
+    split_mined: bool | None = None,
 ) -> None:
     cfg = load_config_for_inference(project_id)
     if min_dbfs is not None:
@@ -322,6 +327,12 @@ def run(
         format="%(asctime)s %(name)s %(levelname)s: %(message)s",
     )
     quiet_noisy_loggers()
+    # Review F8: refuse a decision mode that cannot fire on a short event,
+    # before opening audio or the model.
+    problem = cfg.inference.trigger_mode_problem()
+    if problem is not None:
+        log.error("refusing to start inference: %s", problem)
+        raise SystemExit(f"refusing to start inference: {problem}")
 
     active_requested = _active_requested_classes(cfg, targets_override)
     active_trigger_classes = {c for c in active_requested if c != "_negative"}
@@ -340,6 +351,21 @@ def run(
         if "_negative" in active_requested:
             log.info("_negative selected for observation only; it does not send ArtNet")
 
+    # Review F7: say where each firing class's threshold comes from, and warn
+    # when a [targets] threshold hides a calibrated bundle value.
+    threshold_sources = threshold_provenance(
+        cfg,
+        edge_threshold_classes=edge_threshold_classes(project_id),
+        classes=[c for c in cfg.model.classes if c in active_trigger_classes],
+    )
+    for item in threshold_sources:
+        log.info("threshold source: %s", item.describe())
+        if item.overrides_calibration:
+            log.warning(
+                "threshold for %s is %.2f from %s, not the bundle's calibrated %.2f",
+                item.class_name, item.value, item.source, item.calibrated,
+            )
+
     publisher = EventPublisher(cfg.zmq.publish_endpoint)
     artnet = ArtnetController(cfg) if (with_artnet and cfg.artnet.enabled) else None
 
@@ -354,16 +380,26 @@ def run(
         (flagged_mining or {c for c in active_requested if c in cfg.model.classes})
         if mining_enabled else set()
     )
-    miner = (
-        DetectionMiner(
-            cfg=cfg,
-            project_id=project_id,
-            classes=mining_classes,
-        )
-        if mining_enabled and mining_classes else None
-    )
+    miner: BackgroundMiner | None = None
+    if mining_enabled and mining_classes:
+        # Mining is an optional extra: if the library cannot be opened for
+        # writing (e.g. a read-only path under the systemd unit), say so loudly
+        # and run detection without it rather than not running at all.
+        try:
+            miner = BackgroundMiner(DetectionMiner(
+                cfg=cfg,
+                project_id=project_id,
+                classes=mining_classes,
+                split_channels=split_mined,
+            ))
+        except OSError as exc:
+            log.error("runtime mining disabled: cannot open the library for writing: %s", exc)
+            console.print(f"[bold red]MINING DISABLED[/bold red] cannot write the library: {exc}")
+            miner = None
     if miner is not None and verbose:
-        log.info("runtime mining enabled: classes=%s dir=%s", sorted(mining_classes), miner.root)
+        log.info(
+            "runtime mining enabled: classes=%s dir=%s", sorted(mining_classes), miner.miner.root,
+        )
 
     if resolved_verbose != "none":
         for line in _startup_lines(
@@ -375,6 +411,7 @@ def run(
             live=live,
             verbose=verbose,
             mining_enabled=miner is not None,
+            threshold_sources=threshold_sources,
         ):
             console.print(line)
 
@@ -398,17 +435,16 @@ def run(
         state.freeze_probs = dict(runtime.stats.get("last_smoothed", {}) or state.last_probs)
         state.freeze_class = ev.class_name
         if artnet is not None:
-            target = trigger_to_target(cfg, ev.class_name)
-            if target is not None:
-                ch, value = target
-                artnet.fire(ch, peak=value)
+            artnet.fire_class(ev.class_name)
 
     def on_frame(probs: dict[str, float]) -> None:
         state.last_probs = probs
 
     def on_detection(det: RuntimeDetection):
+        # Queued, not written here: disk I/O runs on the miner's own thread so
+        # a slow or failing write can never delay or stop detection.
         if miner is not None:
-            return miner.maybe_save(det)
+            return miner.submit(det)
         return None
 
     runtime = RealtimeInference(
@@ -441,6 +477,20 @@ def run(
     # Tell systemd we are up (Type=notify). watchdog stays True only when run
     # under systemd; otherwise sd_notify is a harmless no-op.
     watchdog = sd_notify("READY=1")
+    # The watchdog is fed only while the health check passes; on failure the
+    # loop exits non-zero so systemd restarts the service (review F1).
+    health = RuntimeHealth(runtime)
+    unhealthy: str | None = None
+
+    def _healthy() -> bool:
+        nonlocal unhealthy
+        reason = health.check()
+        if reason is None:
+            if watchdog:
+                sd_notify("WATCHDOG=1")
+            return True
+        unhealthy = reason
+        return False
 
     if verbose:
         console.print(
@@ -460,8 +510,8 @@ def run(
                     live_.update(_build_live_table(
                         state, runtime.classes, runtime.stats, active_trigger_classes,
                     ))
-                    if watchdog:
-                        sd_notify("WATCHDOG=1")
+                    if not _healthy():
+                        break
                     time.sleep(0.25)
         else:
             while not stop:
@@ -483,15 +533,21 @@ def run(
                         # Sliding mode: steady ~1 Hz frame line.
                         last_verbose = now
                         _log_verbose_frame(runtime, active_trigger_classes, console, mining_on)
-                if watchdog:
-                    sd_notify("WATCHDOG=1")
+                if not _healthy():
+                    break
     finally:
         runtime.stop()
+        if miner is not None:
+            miner.close()
         if artnet is not None:
             artnet.stop()
         publisher.close()
-        if verbose:
+        if verbose and unhealthy is None:
             log.info("shutdown clean")
+    if unhealthy is not None:
+        log.error("runtime unhealthy, exiting for a restart: %s", unhealthy)
+        console.print(f"[bold red]RUNTIME FAILED[/bold red] {unhealthy}")
+        raise SystemExit(1)
 
 
 def _active_requested_classes(cfg: Config, targets_override: list[str] | None) -> set[str]:
@@ -675,6 +731,7 @@ def _startup_lines(
     live: bool,
     verbose: bool,
     mining_enabled: bool,
+    threshold_sources: list[ThresholdProvenance] | None = None,
 ) -> list[str]:
     layout = ProjectLayout(project_id)
     model_dir = resolve_active_model_dir(layout, cfg.deploy.active_model)
@@ -685,7 +742,7 @@ def _startup_lines(
         cfg.inference.inference_channels,
         cfg.audio.microphone_type,
     )
-    return [
+    lines = [
         (
             f"Project: {project_id} | active model: {active_model}"
         ),
@@ -714,6 +771,9 @@ def _startup_lines(
             f"| live monitor {'on' if live and verbose else 'off'}"
         ),
     ]
+    if threshold_sources:
+        lines.insert(4, "Thresholds: " + " | ".join(t.describe() for t in threshold_sources))
+    return lines
 
 
 def _format_heartbeat(runtime: RealtimeInference) -> str:

@@ -259,7 +259,8 @@ def test_detection_miner_sidecar_includes_all_probability_fields(tmp_path, monke
     assert meta["project_id"] == "p"
     # Mined clips carry no split: a source rule decides where they compose.
     assert "dataset_role" not in meta
-    assert meta["review_status"] == "accepted"
+    # Review F6: unreviewed until someone triages it in the Mined tab.
+    assert meta["review_status"] == "pending"
     assert meta["session_id"].startswith("inference-")
     assert meta["recording_counter"] == 1
     assert meta["probs_percent"]["cheers_loud"] == 91.0

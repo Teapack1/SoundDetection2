@@ -239,7 +239,7 @@ def doctor_train(cfg: Config, project_id: str) -> list[Check]:
 
     # --- (a) split files exist and parse ---
     # train.csv is the whole train+val pool; val is carved out live at train
-    # time (seeded by cfg.training.seed), so preview that same split here
+    # time (seeded by cfg.dataset.split_seed), so preview that same split here
     # rather than requiring a persisted val.csv.
     import csv as csvlib
     from sed.data.splits import split_pool_rows
@@ -252,9 +252,9 @@ def doctor_train(cfg: Config, project_id: str) -> list[Check]:
             return out
         with open(p, "r", encoding="utf-8") as f:
             pool_rows[name] = list(csvlib.DictReader(f))
-    val_fraction = float(getattr(cfg.dataset, "val_fraction", 0.15) or 0.15)
+    val_fraction = float(cfg.dataset.val_fraction)
     train_rows, val_rows, _modes = split_pool_rows(
-        pool_rows["train"], val_frac=val_fraction, seed=cfg.training.seed,
+        pool_rows["train"], val_frac=val_fraction, seed=cfg.dataset.split_seed,
     )
     splits: dict[str, list[dict]] = {"train": train_rows, "val": val_rows, "test": pool_rows["test"]}
     test_note = " (frozen)" if len(splits["test"]) else " (empty — no library test clips)"
@@ -525,11 +525,11 @@ def recommend_training_hyperparams(cfg: Config, project_id: str) -> list[Recomme
         with open(p, "r", encoding="utf-8") as f:
             pool_rows[split] = list(_csv.DictReader(f))
     # train.csv is the whole train+val pool; preview the same live split
-    # train time uses (seeded by cfg.training.seed) rather than requiring a
+    # train time uses (seeded by cfg.dataset.split_seed) rather than requiring a
     # persisted val.csv.
-    val_fraction = float(getattr(cfg.dataset, "val_fraction", 0.15) or 0.15)
+    val_fraction = float(cfg.dataset.val_fraction)
     train_rows, val_rows, _modes = split_pool_rows(
-        pool_rows["train"], val_frac=val_fraction, seed=cfg.training.seed,
+        pool_rows["train"], val_frac=val_fraction, seed=cfg.dataset.split_seed,
     )
     rows_by_split = {"train": train_rows, "val": val_rows, "test": pool_rows["test"]}
     for split, rows in rows_by_split.items():
@@ -639,7 +639,6 @@ def doctor_deploy(cfg: Config, project_id: str) -> list[Check]:
         return out
     out.append(_ok("deployment slot",
                    f"{model_dir.name} classes={list(cfg.model.classes)}"))
-    deployed_classes = list(cfg.model.classes)
 
     int8 = model_dir / "model_int8.xml"
     fp16 = model_dir / "model_fp16.xml"
@@ -651,24 +650,63 @@ def doctor_deploy(cfg: Config, project_id: str) -> list[Check]:
                    f"INT8={'✓' if int8.exists() else '✗'} "
                    f"FP16={'✓' if fp16.exists() else '✗'}"))
 
-    # --- (b) thresholds calibrated? ---
-    calibrated = [c for c in deployed_classes if c != "_negative" and c in cfg.thresholds]
-    needed = [c for c in deployed_classes if c != "_negative"]
-    if not calibrated:
+    # --- (a2) decision mode can fire on a short event? (review F8) ---
+    problem = cfg.inference.trigger_mode_problem()
+    if problem is not None:
+        out.append(_fail("trigger mode", problem,
+                         "set [inference] onset_gating_enabled = true in config.toml"))
+    else:
+        out.append(_ok(
+            "trigger mode",
+            "onset-gated" if cfg.inference.onset_gating_enabled
+            else "sliding, per-window (no smoothing)",
+        ))
+
+    # --- (b) thresholds: calibrated, and actually in use? (review F7) ---
+    from sed.config import edge_threshold_classes, threshold_provenance
+
+    sources = threshold_provenance(
+        cfg, edge_threshold_classes=edge_threshold_classes(project_id),
+    )
+    calibrated = [t for t in sources if t.calibrated is not None]
+    if not sources:
         out.append(_warn(
             "thresholds",
-            "no per-class thresholds set; using defaults",
+            "no target classes fire in this deployment",
+            "enable at least one class in [targets]",
+        ))
+    elif not calibrated:
+        out.append(_warn(
+            "thresholds",
+            "no calibrated thresholds in the bundle: "
+            + " ".join(t.describe() for t in sources),
             "run `sed calibrate --project " + project_id + "` against negatives",
         ))
-    elif set(calibrated) < set(needed):
+    elif len(calibrated) < len(sources):
+        missing = sorted(t.class_name for t in sources if t.calibrated is None)
         out.append(_warn(
             "thresholds",
-            f"some classes uncalibrated: {set(needed) - set(calibrated)}",
+            f"some classes uncalibrated: {missing}",
             "run `sed calibrate` again",
         ))
-    else:
-        out.append(_ok("thresholds",
-                       " ".join(f"{c}={cfg.thresholds[c]:.2f}" for c in calibrated)))
+    overrides = [t for t in sources if t.overrides_calibration]
+    if overrides:
+        edge = [t.class_name for t in overrides if t.source == "edge override"]
+        fix = (
+            "remove `threshold` from [targets]."
+            + ", [targets].".join(edge)
+            + " in the edge config.toml to use the calibrated value"
+            if edge else
+            "re-export the bundle without [targets] thresholds, or re-calibrate"
+        )
+        out.append(_warn(
+            "threshold override",
+            "a [targets] threshold hides the calibrated one: "
+            + " ".join(t.describe() for t in overrides),
+            fix,
+        ))
+    elif sources and len(calibrated) == len(sources):
+        out.append(_ok("thresholds", " ".join(t.describe() for t in sources)))
 
     # --- (c) load model & measure latency ---
     try:

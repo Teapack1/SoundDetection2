@@ -8,7 +8,7 @@ order by sed.runtime.manifest.resolve_runtime_artifact:
     PyTorch checkpoint (checkpoint_*.ckpt)   ← universal — every run has one
 
 Each backend exposes the same contract: ``infer(batch) -> logits (B, C)``.
-Callers (RealtimeInference, FP/h calibration) stay engine-agnostic; the
+Callers (RealtimeInference, FP/1000 calibration) stay engine-agnostic; the
 objective-aware probability conversion happens outside, exactly once.
 
 Kept torch/openvino-free at import time so lightweight edge installs can

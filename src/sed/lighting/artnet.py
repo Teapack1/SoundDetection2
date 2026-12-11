@@ -1,8 +1,11 @@
 """ArtNet output for trigger-driven lighting.
 
 Uses `stupidArtnet` (MIT, threaded 30 Hz keep-alive). On each TriggerEvent we
-schedule a per-class effect on a target channel: fade-in, hold, fade-out.
-Effects are computed in real time on a background thread that ticks at the
+put the class's `[targets]` value on its channel. A value is a code the
+lighting controller maps to a scene (e.g. 85/170/255 for three glass types on
+one channel), so by default it is sent as a step: the exact value for
+`[artnet] hold_ms`, then 0 (review F12). A per-class `artnet_mode = "fade"`
+keeps the old fade-in/hold/fade-out ramp. A background thread ticks at the
 configured FPS and writes the channel buffer.
 """
 
@@ -57,13 +60,18 @@ class Cue:
     """One running effect on the universe."""
     channel: int                                 # 1-indexed DMX channel
     start_ts: float
-    fade_in_ms: int = 80
+    peak: int = 255                              # 0-255, the class's code
+    mode: str = "step"                           # "step" | "fade"
     hold_ms: int = 600
+    fade_in_ms: int = 80
     fade_out_ms: int = 1000
-    peak: int = 255                              # 0-255
 
     def value(self, now: float) -> int:
         elapsed_ms = (now - self.start_ts) * 1000
+        if elapsed_ms < 0:
+            return 0
+        if self.mode != "fade":
+            return self.peak if elapsed_ms < self.hold_ms else 0
         if elapsed_ms < self.fade_in_ms:
             return int(self.peak * elapsed_ms / max(1, self.fade_in_ms))
         elapsed_ms -= self.fade_in_ms
@@ -75,8 +83,18 @@ class Cue:
         return 0
 
     def is_done(self, now: float) -> bool:
-        total = self.fade_in_ms + self.hold_ms + self.fade_out_ms
+        total = self.hold_ms
+        if self.mode == "fade":
+            total += self.fade_in_ms + self.fade_out_ms
         return (now - self.start_ts) * 1000 >= total
+
+
+def channel_values(cues: list[Cue], now: float) -> dict[int, int]:
+    """DMX value per channel for one frame. One cue runs per channel."""
+    values: dict[int, int] = {}
+    for c in cues:
+        values[c.channel] = max(values.get(c.channel, 0), c.value(now))
+    return values
 
 
 class ArtnetController:
@@ -103,9 +121,27 @@ class ArtnetController:
             cfg.artnet.target_ip, cfg.artnet.universe, cfg.artnet.fps,
         )
 
-    def fire(self, channel: int, peak: int = 255) -> None:
+    def fire(self, channel: int, peak: int = 255, *, mode: str = "step") -> None:
+        """Start a cue. It replaces any cue still running on its channel, so
+        two classes sharing a channel never mix their codes."""
+        cue = Cue(
+            channel=channel,
+            start_ts=time.monotonic(),
+            peak=peak,
+            mode=mode,
+            hold_ms=int(self.cfg.artnet.hold_ms),
+        )
         with self._lock:
-            self._cues.append(Cue(channel=channel, start_ts=time.monotonic(), peak=peak))
+            self._cues = [c for c in self._cues if c.channel != channel]
+            self._cues.append(cue)
+
+    def fire_class(self, class_name: str) -> bool:
+        """Fire the `[targets]` cue for a triggered class; False if it has none."""
+        target = self.cfg.targets.get(class_name)
+        if target is None or not target.enabled:
+            return False
+        self.fire(int(target.channel), peak=int(target.value), mode=target.artnet_mode)
+        return True
 
     def stop(self) -> None:
         self._stop.set()
@@ -122,10 +158,7 @@ class ArtnetController:
             now = time.monotonic()
             with self._lock:
                 self._cues = [c for c in self._cues if not c.is_done(now)]
-                values: dict[int, int] = {}
-                for c in self._cues:
-                    v = c.value(now)
-                    values[c.channel] = max(values.get(c.channel, 0), v)
+                values = channel_values(self._cues, now)
                 for i in range(512):
                     self._buf[i] = values.get(i + 1, 0)
                 self.universe.set(bytes(self._buf))
@@ -135,9 +168,9 @@ class ArtnetController:
 def trigger_to_target(cfg: Config, class_name: str) -> tuple[int, int] | None:
     """Look up the DMX (channel, value) for a triggered class.
 
-    Returns None if the class isn't in [targets] or is disabled. The value
-    is what the channel will fade up to at the cue peak — defaults to 255
-    (full) but can be set per-class to use one channel for multiple classes
+    Returns None if the class isn't in [targets] or is disabled. The value is
+    the code sent on the channel (a step by default, see `Cue`) — defaults to
+    255 but can be set per-class to use one channel for multiple classes
     (see TargetCfg docstring)."""
     target = cfg.targets.get(class_name)
     if target is None or not target.enabled:

@@ -105,6 +105,10 @@ echo "==> 5) logging + caches"
 # written inside the read-only repo/venv under ProtectSystem=strict.
 mkdir -p /var/log/sed /var/cache/sed
 chown "$SED_USER":"$SED_USER" /var/log/sed /var/cache/sed
+# Runtime mining writes clips to data_library/mined/ and appends to the library
+# index; sed.service re-opens data_library/ read-write for that.
+mkdir -p "$SED_HOME/data_library/mined"
+chown -R "$SED_USER":"$SED_USER" "$SED_HOME/data_library"
 
 echo "==> 6) project scaffold"
 # Ensure projects/<id>/ exists with a user-editable config.toml. On a fresh

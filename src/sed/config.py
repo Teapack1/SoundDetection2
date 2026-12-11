@@ -1050,10 +1050,15 @@ class DatasetCfg(BaseModel):
     external_positives_pool: str = "data_library/sounds"
     external_negatives_pool: str = "data_library/sounds"
     # Fraction of each class held out for validation (session-grouped,
-    # leakage-free). Applies to every project, clip/frame alike. Not a
+    # leakage-free). 0 trains on everything with no validation. Not a
     # compose-time artifact: the training pipeline carves val out of
-    # train.csv live, at train start, seeded by [training] seed.
+    # train.csv live, at train start, seeded by `split_seed`.
     val_fraction: float = Field(default=0.15, ge=0.0, lt=0.9)
+    # Seed of the train/val split — independent of [training] seed, so seed
+    # replicates vary initialisation and data order on the SAME validation set
+    # (and share one fitted feature-scaling fit). Change it to measure split
+    # variance on purpose.
+    split_seed: int = 42
     # Optional split-derived frozen test. Compose carves a deterministic,
     # session-grouped slice from the training pool, persists it under
     # dataset/frozen_test_split.json, and reuses it so the same held-out clips
@@ -1197,8 +1202,13 @@ class TrainingCfg(BaseModel):
     # (1.0 = uniform lr_backbone, as before; <1.0 gives earlier stages a lower LR).
     lr_layer_decay: float = 1.0
     loss: str = "bce_logits"
-    focal_gamma_pos: float = 1.0
-    focal_gamma_neg: float = 2.0
+    # Asymmetric loss (loss = "asymmetric_focal"): focusing exponent on positive
+    # targets, on negative targets, and the probability shift that discards
+    # very easy negatives (Ridnik et al., 2021). Applies per target polarity —
+    # every class has positives and negatives.
+    focal_gamma_pos: float = 0.0
+    focal_gamma_neg: float = 4.0
+    focal_clip: float = 0.05
     # SpecAugment-style masking on training spectrograms only. Off by default;
     # enable after a clean baseline when extra invariance is useful. Frequency
     # masks apply to feature rows (mel bands or linear-frequency bins).
@@ -1232,8 +1242,7 @@ class TrainingCfg(BaseModel):
     #
     # Per 1000 clips, not per hour: negatives are captured as onset-triggered
     # batches while the room is busy, so "clips" is the denominator the material
-    # actually supports. Hours are unknown — nothing records how long the batch
-    # was drawn from. `calibrate_fph` is accepted as a legacy alias.
+    # actually supports. The system has no per-hour false-alarm metric.
     calibrate_after: bool = False
     calibrate_per_1000: float = 1.0
     calibrate_negsrc: str = "venue"
@@ -1275,24 +1284,6 @@ class TrainingCfg(BaseModel):
         if "int8_max_f1_regression" in values and "int8_max_regression" not in values:
             values["int8_max_regression"] = values["int8_max_f1_regression"]
         values.pop("int8_max_f1_regression", None)
-        return values
-
-    @model_validator(mode="before")
-    @classmethod
-    def _migrate_calibrate_budget(cls, data: Any) -> Any:
-        """Accept the old per-hour budget key.
-
-        The unit changed (per hour -> per 1000 clips) when calibration moved to
-        recorded clip batches, whose denominator is clips. The numeric value
-        carries over unchanged: both express "how many false fires I tolerate",
-        and every project on disk set it to a small integer.
-        """
-        if not isinstance(data, dict):
-            return data
-        values = dict(data)
-        if "calibrate_fph" in values and "calibrate_per_1000" not in values:
-            values["calibrate_per_1000"] = values["calibrate_fph"]
-        values.pop("calibrate_fph", None)
         return values
 
     @model_validator(mode="before")
@@ -1352,6 +1343,10 @@ class TrainingCfg(BaseModel):
                 "training.loss must be one of: cross_entropy, categorical_crossentropy, "
                 "asymmetric_focal, bce_logits"
             )
+        if self.focal_gamma_pos < 0 or self.focal_gamma_neg < 0:
+            raise ValueError("training.focal_gamma_pos/neg must be >= 0")
+        if not 0.0 <= self.focal_clip < 1.0:
+            raise ValueError("training.focal_clip must be in [0, 1)")
         if self.batch_size <= 0 or self.epochs <= 0:
             raise ValueError("training batch_size and epochs must be positive")
         if self.accumulate_grad_batches <= 0:
@@ -1641,7 +1636,10 @@ class InferenceCfg(BaseModel):
     # training/frozen-test clips were built (onset-centered), so brief transients
     # (e.g. glass clinks) are no longer missed by the temporal-consensus gate.
     # The onset detector params come from the [onset] block (same as recording).
-    onset_gating_enabled: bool = False
+    # On by default (review F8): the sliding path with smoothing needs a score
+    # held high for seconds and cannot fire on a 0.2 s event; the runtime
+    # refuses that combination (see `trigger_mode_problem`).
+    onset_gating_enabled: bool = True
     # When False, live inference fires on the raw per-window probability the
     # moment it crosses threshold (no median / EMA / hysteresis / consecutive
     # frames). This makes the live decision identical to the frozen-test
@@ -1679,6 +1677,27 @@ class InferenceCfg(BaseModel):
                 return [int(part.strip()) for part in stripped.split(",") if part.strip()]
             return [int(stripped)]
         return value
+
+    def trigger_mode_problem(self) -> str | None:
+        """Why this decision mode cannot fire on a short event, or None.
+
+        Review F8: without onset gating the runtime slides a window every
+        `hop_ms`, and smoothing (median, EMA, hysteresis, N consecutive
+        windows) then needs the score held above threshold for several hops.
+        A 0.2 s clink fills at most one window, so it never fires. Offline
+        scoring may still simulate this mode; the live runtime refuses it.
+        It is not a schema error, so older bundles that froze these keys still
+        load (the edge config decides the mode).
+        """
+        if self.onset_gating_enabled or not self.smoothing_enabled:
+            return None
+        return (
+            "[inference] onset_gating_enabled = false with smoothing_enabled = true "
+            f"needs a score held high over {self.consecutive_frames} smoothed windows "
+            f"at a {self.hop_ms} ms hop and cannot fire on a short event. Set "
+            "onset_gating_enabled = true (recommended), or smoothing_enabled = false "
+            "for per-window sliding decisions."
+        )
 
     @model_validator(mode="after")
     def _check_inference(self) -> "InferenceCfg":
@@ -1720,6 +1739,9 @@ class MiningCfg(BaseModel):
     """
     enabled: bool = False
     output_dir: str = "mined"
+    # Split each multichannel mined clip into per-channel mono clips right
+    # after saving, so training uses the microphone that actually fired.
+    split_channels: bool = True
     per_class_min_confidence: dict[str, float] = Field(default_factory=dict)
     # Per-class cooldown between mined "threshold" clips. Without it the miner
     # saves a clip on every hop a class stays above threshold (e.g. ~1.4/s at
@@ -1761,6 +1783,22 @@ class ArtnetCfg(BaseModel):
     target_ip: str = ""
     universe: int = 0
     fps: int = 30
+    # How long a trigger's value stays on its channel before it returns to 0
+    # (review F12). The value is a code the lighting controller maps to a
+    # scene, so it is sent as a step; fades belong to the controller.
+    hold_ms: int = 600
+
+    @model_validator(mode="after")
+    def _check_artnet(self) -> "ArtnetCfg":
+        if self.fps <= 0:
+            raise ValueError("[artnet] fps must be positive")
+        frame_ms = 1000.0 / self.fps
+        if self.hold_ms < 2 * frame_ms:
+            raise ValueError(
+                f"[artnet] hold_ms must cover at least two frames at {self.fps} fps "
+                f"({2 * frame_ms:.0f} ms) so the controller sees the value"
+            )
+        return self
 
 
 class ZmqCfg(BaseModel):
@@ -1827,6 +1865,11 @@ class TargetCfg(BaseModel):
                     trainable but still pool into the shared veto gate and
                     false-alarm metric.
       - `channel` / `value`  DMX channel + value sent on trigger.
+      - `artnet_mode` "step" (default) holds `value` for `[artnet] hold_ms`,
+                    then 0, so the channel only ever carries this class's code
+                    (review F12). "fade" ramps 0 → value → 0 and passes through
+                    every lower value on the way; use it only on a channel that
+                    carries a single class.
 
     Example: 3 glass classes share channel 1 by using distinct values:
       clink_wine_thin   → channel=1, value=85
@@ -1842,6 +1885,7 @@ class TargetCfg(BaseModel):
     role: Literal["target", "negative", "suppressor"] | None = None  # explicit role override
     channel: int = 1                       # 1-indexed DMX channel
     value: int = 255                       # DMX value 0-255 sent on trigger
+    artnet_mode: Literal["step", "fade"] = "step"  # see class docstring (review F12)
 
     @model_validator(mode="after")
     def _check_target(self) -> "TargetCfg":
@@ -2555,7 +2599,8 @@ auto_test_rules = ["fixed@0.90"]
 # bundle and cannot be changed here.
 inference_channels = [0]
 multi_mic_mode = "max" # max | best | mean | single
-smoothing_enabled = true
+onset_gating_enabled = true # score one onset-centred window per transient
+smoothing_enabled = true # sliding mode only; ignored with onset gating
 default_threshold = 0.9
 margin_to_second_best = 0.08
 negative_max = 0.5
@@ -2576,6 +2621,7 @@ min_dbfs = "off" # "off" or dBFS number
 enabled = false
 target_ip = ""
 universe = 0
+hold_ms = 600 # each trigger holds its [targets] value this long, then 0
 
 [mining]
 enabled = false
@@ -2943,6 +2989,94 @@ def load_config_for_inference_model(project_id: str, model_id: str = "") -> Conf
                 merged_targets[cls] = target
         cfg.targets = merged_targets
     return Config.model_validate(cfg.model_dump(mode="json"))
+
+
+# Where one class's effective decision threshold comes from (review F7). The
+# order mirrors `Config.class_threshold`.
+THRESHOLD_SOURCE_EDGE = "edge override"
+THRESHOLD_SOURCE_BUNDLE_TARGET = "bundle target"
+THRESHOLD_SOURCE_CALIBRATED = "bundle calibrated"
+THRESHOLD_SOURCE_DEFAULT = "default_threshold"
+
+
+class ThresholdProvenance(BaseModel):
+    """One target class's effective threshold and the value it shadows.
+
+    ``calibrated`` is the bundle's ``[thresholds]`` entry for the class (what
+    `sed calibrate` writes into runtime_settings.json), or None. A ``[targets]``
+    threshold, from the edge config.toml or frozen into the bundle, wins over
+    it; `overrides_calibration` says when that changes the value.
+    """
+
+    class_name: str
+    value: float
+    source: str
+    calibrated: float | None = None
+
+    @property
+    def overrides_calibration(self) -> bool:
+        return (
+            self.calibrated is not None
+            and self.source != THRESHOLD_SOURCE_CALIBRATED
+            and abs(self.value - self.calibrated) > 1e-6
+        )
+
+    def describe(self) -> str:
+        text = f"{self.class_name} {self.value:.2f} ({self.source}"
+        if self.calibrated is not None and self.source != THRESHOLD_SOURCE_CALIBRATED:
+            text += f", bundle calibrated {self.calibrated:.2f}"
+        return text + ")"
+
+
+def threshold_provenance(
+    cfg: Config,
+    *,
+    edge_threshold_classes: set[str] | frozenset[str] = frozenset(),
+    classes: list[str] | None = None,
+) -> list[ThresholdProvenance]:
+    """Explain `Config.class_threshold` for each target-role class.
+
+    ``edge_threshold_classes`` names the classes whose ``[targets]`` entry in
+    the edge config.toml sets ``threshold`` (see `edge_threshold_classes`);
+    any other ``[targets]`` threshold was frozen into the bundle.
+    """
+    names = list(cfg.model.classes) if classes is None else list(classes)
+    out: list[ThresholdProvenance] = []
+    for cls in names:
+        if cfg._role_for(cls) != "target":
+            continue
+        calibrated = cfg.thresholds.get(cls)
+        calibrated = float(calibrated) if calibrated is not None else None
+        target = cfg.targets.get(cls)
+        if target is not None and target.threshold is not None:
+            source = (
+                THRESHOLD_SOURCE_EDGE if cls in edge_threshold_classes
+                else THRESHOLD_SOURCE_BUNDLE_TARGET
+            )
+        elif calibrated is not None:
+            source = THRESHOLD_SOURCE_CALIBRATED
+        else:
+            source = THRESHOLD_SOURCE_DEFAULT
+        out.append(ThresholdProvenance(
+            class_name=cls,
+            value=cfg.class_threshold(cls),
+            source=source,
+            calibrated=calibrated,
+        ))
+    return out
+
+
+def edge_threshold_classes(project_id: str) -> set[str]:
+    """Classes whose edge config.toml ``[targets]`` entry sets ``threshold``.
+
+    `load_config_for_inference_model` lets these entries replace the bundle's,
+    so their threshold wins over a calibrated bundle value.
+    """
+    try:
+        edge = load_config(project_id)
+    except FileNotFoundError:
+        return set()
+    return {cls for cls, target in edge.targets.items() if target.threshold is not None}
 
 
 def load_config_for_inference(project_id: str) -> Config:

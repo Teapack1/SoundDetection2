@@ -197,6 +197,7 @@ def _mined_clip(
     *,
     project_id: str = "p",
     session_id: str = "inference-20260618T010203Z-abc123",
+    review_status: str = "pending",
 ):
     from sed.config import LIBRARY_DIR
     from sed.data.library import Library
@@ -215,7 +216,7 @@ def _mined_clip(
                 "project_id": project_id,
                 "dataset_role": "train",
                 "density": "normal",
-                "review_status": "accepted",
+                "review_status": review_status,
                 "uuid": f"mined-{label}-{session_id}",
                 "session_id": session_id,
                 "recording_counter": 1,
@@ -320,66 +321,125 @@ def test_dataset_sources_map_labels_to_classes(tmp_path, monkeypatch):
     assert ignored.relpath not in rows
 
 
-def test_compose_auto_assigns_mined_buckets_to_negative(tmp_path, monkeypatch):
+def test_compose_does_not_auto_assign_mined_clips_to_negative(tmp_path, monkeypatch):
+    """Review F6: a mined clip is the model's own guess, never automatic background."""
     _patch_library_paths(tmp_path, monkeypatch)
 
     from sed.config import Config, ProjectLayout
-    from sed.data.compose import load_dataset_selection, compose_dataset
+    from sed.data.compose import compose_dataset, load_dataset_selection
 
     layout = ProjectLayout("p")
     layout.create()
     mined = _mined_clip(tmp_path, "cheers_loud", project_id="p")
+    assert mined.review_status == "pending"
 
     cfg = Config()
     cfg.model.classes = ["_negative", "cheers_loud"]
 
     summary = compose_dataset(cfg, "p")
 
-    assert summary["by_origin"]["_negative"]["mined"] == 1
+    assert summary["by_origin"].get("_negative", {}).get("mined", 0) == 0
     selection = load_dataset_selection(layout)
-    rules = selection["assignments"]["_negative"]
-    assert len(rules) == 1
-    assert rules[0]["source_bucket"] == "mined"
-    assert rules[0]["auto_source"] == "mined"
-    assert rules[0]["labels"] == ["cheers_loud"]
-    assert rules[0]["session"] == mined.session_id
-
+    for rows in selection["assignments"].values():
+        rows = rows if isinstance(rows, list) else [rows]
+        assert not any(r.get("auto_source") == "mined" for r in rows if isinstance(r, dict))
     rows = (layout.dataset_dir / "train.csv").read_text(encoding="utf-8")
-    assert mined.relpath in rows
-    assert "_negative" in rows
+    assert mined.relpath not in rows
 
 
-def test_removed_auto_mined_rule_stays_removed_on_compose(tmp_path, monkeypatch):
+def test_compose_removes_legacy_auto_mined_rules_and_keeps_manual_ones(tmp_path, monkeypatch):
     _patch_library_paths(tmp_path, monkeypatch)
 
     from sed.config import Config, ProjectLayout
     from sed.data.compose import (
         compose_dataset,
         load_dataset_selection,
-        mark_auto_mined_rules_dismissed,
         write_dataset_selection,
     )
 
     layout = ProjectLayout("p")
     layout.create()
-    _mined_clip(tmp_path, "cheers_loud", project_id="p")
+    accepted = _mined_clip(
+        tmp_path,
+        "cheers_loud",
+        project_id="p",
+        session_id="inference-20260618T010203Z-acc111",
+        review_status="accepted",
+    )
 
     cfg = Config()
     cfg.model.classes = ["_negative", "cheers_loud"]
-    compose_dataset(cfg, "p")
-
     selection = load_dataset_selection(layout)
-    auto_rule = selection["assignments"]["_negative"][0]
-    assert mark_auto_mined_rules_dismissed(selection, [auto_rule]) is True
-    selection["assignments"]["_negative"] = []
+    selection["assignments"]["_negative"] = [
+        {
+            "source_bucket": "mined",
+            "labels": ["cheers_loud"],
+            "session": accepted.session_id,
+            "auto_source": "mined",
+            "auto_bucket_key": "mined|cheers_loud|legacy",
+        },
+    ]
+    selection["assignments"]["cheers_loud"] = [
+        {"source_bucket": "mined", "labels": ["cheers_loud"]},
+    ]
     write_dataset_selection(layout, selection)
 
     summary = compose_dataset(cfg, "p")
     refreshed = load_dataset_selection(layout)
 
-    assert summary["by_origin"]["_negative"]["mined"] == 0
     assert refreshed["assignments"].get("_negative") in (None, [])
-    assert auto_rule["auto_bucket_key"] in refreshed["auto_mined_dismissed_bucket_keys"]
+    assert refreshed["assignments"]["cheers_loud"] == [
+        {"source_bucket": "mined", "labels": ["cheers_loud"]},
+    ]
+    assert summary["by_origin"].get("_negative", {}).get("mined", 0) == 0
+    assert summary["by_origin"]["cheers_loud"]["mined"] == 1
+    rows = (layout.dataset_dir / "train.csv").read_text(encoding="utf-8")
+    assert accepted.relpath in rows
+
+
+def test_pending_mined_clip_never_trains_even_under_an_all_status_rule(tmp_path, monkeypatch):
+    _patch_library_paths(tmp_path, monkeypatch)
+
+    from sed.config import Config, ProjectLayout
+    from sed.data.compose import (
+        compose_dataset,
+        load_dataset_selection,
+        write_dataset_selection,
+    )
+
+    layout = ProjectLayout("p")
+    layout.create()
+    pending = _mined_clip(
+        tmp_path,
+        "cheers_loud",
+        project_id="p",
+        session_id="inference-20260618T010203Z-pen222",
+    )
+    accepted = _mined_clip(
+        tmp_path,
+        "cheers_loud",
+        project_id="p",
+        session_id="inference-20260618T010203Z-acc333",
+        review_status="accepted",
+    )
+
+    cfg = Config()
+    cfg.model.classes = ["_negative", "cheers_loud"]
+    selection = load_dataset_selection(layout)
+    selection["assignments"]["_negative"] = [
+        {"source_bucket": "mined", "labels": ["cheers_loud"], "review_status": "all"},
+    ]
+    write_dataset_selection(layout, selection)
+
+    compose_dataset(cfg, "p")
+
+    csvs = "".join(
+        (layout.dataset_dir / name).read_text(encoding="utf-8")
+        for name in ("train.csv", "val.csv")
+        if (layout.dataset_dir / name).exists()
+    )
+    assert pending.relpath not in csvs
+    assert accepted.relpath in csvs
 
 
 def test_dataset_sources_project_ids_filter_library_clips(tmp_path, monkeypatch):

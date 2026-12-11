@@ -150,7 +150,7 @@ uv run sed record \
 * `-de, --density <level>`: Noise density context (`empty` | `quiet` | `normal` | `busy` | `peak`).
 * `-ch, --channels <indexes>`: Override channel indexes to record (e.g., `0` or `0,2`).
 * `-ot, --onset-threshold <db>`: Override onset trigger floor in dB.
-* `--split`: Auto-split multichannel recordings into per-channel mono clips on save.
+* `--split`: Auto-split multichannel recordings into per-channel mono clips on save. Training uses the split channels of the microphones that triggered; the multichannel original stays as the archive.
 * `-t, --test`: Mark clips as frozen test material (requires `--project`).
 * `--serve`: Open the recording console instead of recording in the terminal.
   `--port` changes the port (default 8790).
@@ -171,7 +171,7 @@ uv run sed library import <src_dir> --class <label> [--project <project_id>] [--
 ### Split Multichannel WAVs
 The original is kept; mono clips land under `sounds/<label>/<label>_ch<c>/` with sidecars linking back to their parent.
 ```bash
-uv run sed library split-channels --all                  # Split all multichannel clips
+uv run sed library split-channels --all                  # Split all multichannel clips (recorded and mined)
 uv run sed library split-channels --class <label>        # Split all clips under a label
 uv run sed library split-channels --uuid <uuid>          # Split one clip by library UUID
 uv run sed library split-channels --all --force          # Re-split, overwriting existing mono clips
@@ -262,7 +262,9 @@ The live bars refresh every `[inference] hop_ms` (default 300 ms). With `onset_g
 
 ### Mine Detections (collect hard examples live)
 
-Save detected clips during live inference for review. Set which classes to mine in `[targets]` (`mine = true`, including `_negative`); mining shares each class's `threshold`.
+Save detected clips during live inference for review. Set which classes to mine in `[targets]` (`mine = true`, including `_negative`); a class is mined at its `mine_threshold`, else at its `threshold`.
+
+A `threshold` set in `[targets]` (in the edge `config.toml` or frozen into the bundle) wins over the bundle's calibrated `[thresholds]`. The runtime prints a `Thresholds:` line at start with each class's value and source, and `sed check deploy` warns when a `[targets]` threshold hides a calibrated value. Leave `threshold` out of `[targets]` to use the calibrated one.
 
 ```toml
 [targets]
@@ -274,9 +276,10 @@ _negative   = { enabled = false, mine = true, threshold = 0.5 }   # capture fals
 uv run sed inference --project <project_id> --verbose live --no-artnet --mine
 ```
 
-* Saves `data_library/mined/<predicted_class>/<clip>.wav` + a trainable mined sidecar labeled as the predicted class.
+* Saves `data_library/mined/<predicted_class>/<clip>.wav` + a sidecar labeled as the predicted class with `review_status = "pending"`. Pending clips never reach a training set.
+* Multichannel mined clips are split into per-channel mono clips right after saving (`[mining] split_channels`; `--no-split` keeps them whole); training uses the channel of the microphone that fired.
 * Only onset-gated windows above the class threshold are saved (live bars show a `Mined:` counter).
-* Mined buckets appear in Inspect Library as `bucket=mined` and are automatically assigned to `_negative` per inference session. Preview them in the Inspect **Mined** tab and remove or reassign the source rules as needed.
+* Mined buckets appear in Inspect Library as `bucket=mined`. Listen to them in the Inspect **Mined** tab and triage each clip: accept it as `_negative` or reclassify it to the right class. Nothing is assigned to `_negative` automatically; older automatic mined rules are removed on the next compose.
 
 ---
 
@@ -315,5 +318,5 @@ sudo -u sed /home/sed/SoundDetection2/.venv/bin/sed inference --project <project
 - **No input signal / wrong channels:** `sed record --serve` shows a live level per channel next to its checkbox, so you can see which inputs are actually connected. Channel indexes are 0-based: interface input N is index N-1.
 - **Trigger too sensitive / not firing:** Drag the onset floor in the recording console (or press Auto-calibrate) and watch the `flux vs gate` readout; adjust `-ot` when recording from the terminal, or `[onset] mad_k` / `min_flux_db` in config.
 - **Empty Augmented list in Inspect:** Assign your generated clips to a class (bucket `derived`) in the Inspect UI.
-- **Too many false positives:** Re-calibrate with a lower budget: `sed calibrate --project <id> --target-per-1000 0.5`. If the model is firing on cutlery or glass handling specifically, that is a class-space problem rather than a threshold one — see `docs/pretraining_guide.md` on suppressor classes.
+- **Too many false positives:** Re-calibrate with a lower budget: `sed calibrate --project <id> --target-per-1000 0.5`. If the model is firing on cutlery or glass handling specifically, that is a class-space problem rather than a threshold one — add a `hardnegs` suppressor class (see `docs/training_guide.md`).
 - **Edge fails to load or runs the wrong model:** Run `sed check deploy` on the edge; set the model with `sed models select --project <id> <model_id>` (copy IDs from `sed models compare`).

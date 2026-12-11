@@ -30,6 +30,7 @@ from sed.config import (
 from sed.data.library import (
     DERIVED_CATEGORY,
     MINED_CATEGORY,
+    PENDING_REVIEW_STATUS,
     PRETRAIN_CATEGORY,
     RAW_CATEGORY,
     Library,
@@ -1594,56 +1595,41 @@ def _clip_text_matches_rule(clip: LibraryClip, rule: dict) -> bool:
     return True
 
 
-def _clip_bucket_session_value(clip: LibraryClip) -> str:
-    return clip.session_id or (clip.recorded_at[:10] if clip.recorded_at else "")
 
-
-def _mic_rule_fields_for_clip(clip: LibraryClip) -> dict:
-    channels = sorted(set(int(ch) for ch in clip_mic_channels(clip)))
-    if channels:
-        return {"triggered_channels": channels}
-    if clip.clip_kind == "channel_split" and clip.channel_index is not None:
-        return {"channel_index": int(clip.channel_index)}
-    return {"mic_filter": "unknown"}
-
-
-def _auto_mined_bucket_key(clip: LibraryClip) -> str:
-    payload = {
-        "label": clip.label,
-        "project_id": clip.project_id,
-        "density": clip.density,
-        "tags": list(clip.tags or []),
-        "source_bucket": "mined",
-        "clip_kind": clip.clip_kind,
-        "mic": _mic_rule_fields_for_clip(clip),
-        "session": _clip_bucket_session_value(clip),
+def _split_family(lib: Library) -> dict[str, LibraryClip]:
+    """Multichannel originals that have per-channel splits, keyed by uuid."""
+    clips = lib.all_clips()
+    parents_with_splits = {
+        c.parent_uuid for c in clips if c.clip_kind == "channel_split" and c.parent_uuid
     }
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
-
-
-def _auto_mined_rule_for_bucket(key: str, clips: list[LibraryClip]) -> dict:
-    first = clips[0]
-    rule = {
-        "id": f"auto-mined-{key[:12]}",
-        "labels": [first.label],
-        "project_ids": [first.project_id],
-        "split": "train",
-        "density": first.density,
-        "source_bucket": "mined",
-        "clip_kind": first.clip_kind,
-        "auto_source": "mined",
-        "auto_bucket_key": key,
-        "count": len(clips),
+    return {
+        c.uuid: c for c in clips
+        if c.clip_kind == "multichannel" and c.uuid and c.uuid in parents_with_splits
     }
-    tags = [str(tag) for tag in (first.tags or []) if str(tag)]
-    if tags:
-        rule["tags_all"] = tags
-    session = _clip_bucket_session_value(first)
-    if session:
-        rule["session"] = session
-    rule.update(_mic_rule_fields_for_clip(first))
-    return rule
+
+
+def _default_channel_choice(clip: LibraryClip, split_parents: dict[str, LibraryClip]) -> bool:
+    """Whether a rule without an explicit ``clip_kind`` takes this clip.
+
+    The model is mono, so a multichannel recording trains through its
+    per-channel splits: the original is only an archive once it has been split
+    (``--split`` while recording, or automatically for mined clips). A split
+    channel is taken when that microphone triggered the recording, or when the
+    recording carries no trigger information (continuous / manual capture) —
+    an off-axis microphone that did not fire may not contain the event at all.
+    """
+    if clip.clip_kind == "multichannel":
+        return clip.uuid not in split_parents
+    if clip.clip_kind != "channel_split":
+        return True
+    parent = split_parents.get(clip.parent_uuid or "")
+    triggered = set(int(ch) for ch in (parent.triggered_channels if parent else []) or [])
+    if not triggered:
+        return True
+    own = list(clip.recorded_channels or [])
+    if not own and clip.microphone is not None:
+        own = [int(clip.microphone)]
+    return bool(own) and int(own[0]) in triggered
 
 
 def mark_auto_mined_rules_dismissed(selection: dict, rows: list[dict]) -> bool:
@@ -1670,77 +1656,51 @@ def mark_auto_mined_rules_dismissed(selection: dict, rows: list[dict]) -> bool:
     return changed
 
 
-def ensure_auto_mined_negative_rules(
+def remove_auto_mined_negative_rules(
     cfg: Config | None,
     layout: ProjectLayout,
     selection: dict | None = None,
     *,
     write: bool = False,
 ) -> tuple[dict, bool]:
-    """Persist one auto `_negative` source rule per mined library bucket."""
+    """Drop the automatic `_negative` source rules earlier versions added.
+
+    Review F6: compose used to add one `_negative` rule per mined bucket for
+    every mined label, so a clip the model fired on as a target (a real clink,
+    or a false positive nobody listened to) was trained as background. Mined
+    clips now arrive as ``review_status = "pending"`` and reach training only
+    after triage in the Mined tab (accept as negative, or reclassify); a
+    pending clip is skipped whatever rule matches it. This removes the
+    generated rows (``auto_source == "mined"``); rules a person wrote are kept.
+    """
+    _ = cfg
     selection = load_dataset_selection(layout) if selection is None else selection
-    if cfg is None or "_negative" not in set(cfg.model.classes):
-        return selection, False
-
-    lib = Library()
-    buckets: dict[str, list[LibraryClip]] = {}
-    for clip in lib.query(
-        category=MINED_CATEGORY,
-        project_ids={layout.id},
-        split="train",
-        review_status="accepted",
-    ):
-        key = _auto_mined_bucket_key(clip)
-        buckets.setdefault(key, []).append(clip)
-
-    dismissed_raw = selection.setdefault(AUTO_MINED_DISMISSALS_KEY, [])
-    dismissed = {str(key) for key in dismissed_raw if str(key)} if isinstance(dismissed_raw, list) else set()
-    if not isinstance(dismissed_raw, list):
-        selection[AUTO_MINED_DISMISSALS_KEY] = sorted(dismissed)
-
-    assignments = selection.setdefault("assignments", {})
+    assignments = selection.get("assignments")
     if not isinstance(assignments, dict):
-        assignments = {}
-        selection["assignments"] = assignments
-
-    rows_raw = assignments.get("_negative", [])
-    if isinstance(rows_raw, dict):
-        rows = [rows_raw]
-    elif isinstance(rows_raw, list):
-        rows = [row for row in rows_raw if isinstance(row, dict)]
-    else:
-        rows = []
-
-    changed = rows != rows_raw
-    kept: list[dict] = []
-    live_auto_keys: set[str] = set()
-    for row in rows:
-        if str(row.get("auto_source") or "") != "mined":
-            kept.append(row)
+        return selection, False
+    changed = False
+    removed = 0
+    for class_name in list(assignments):
+        rows_raw = assignments[class_name]
+        rows = rows_raw if isinstance(rows_raw, list) else [rows_raw]
+        kept = [
+            row for row in rows
+            if not (isinstance(row, dict) and str(row.get("auto_source") or "") == "mined")
+        ]
+        if len(kept) == len(rows):
             continue
-        key = str(row.get("auto_bucket_key") or "")
-        if not key or key not in buckets or key in dismissed:
-            changed = True
-            continue
-        generated = _auto_mined_rule_for_bucket(key, buckets[key])
-        kept.append(generated)
-        live_auto_keys.add(key)
-        if row != generated:
-            changed = True
-
-    for key in sorted(buckets):
-        if key in live_auto_keys or key in dismissed:
-            continue
-        kept.append(_auto_mined_rule_for_bucket(key, buckets[key]))
+        removed += len(rows) - len(kept)
         changed = True
-
-    if kept:
-        assignments["_negative"] = kept
-    elif "_negative" in assignments:
-        assignments.pop("_negative", None)
-        changed = True
-
+        if kept:
+            assignments[class_name] = kept
+        else:
+            assignments.pop(class_name, None)
     if changed:
+        log.warning(
+            "removed %d automatic mined source rule(s) from project %s: mined clips "
+            "now reach training only after review in the Mined tab",
+            removed, layout.id,
+        )
         selection["updated_at"] = datetime_now_utc_iso()
         if write:
             write_dataset_selection(layout, selection)
@@ -1836,6 +1796,7 @@ def _library_clips_for_class(
     selected_clip_refs = _selection_clip_refs(selection, class_name)
     out: list[SourceClip] = []
     seen: set[str] = set()
+    split_parents: dict[str, LibraryClip] | None = None
 
     if selected_clip_refs:
         categories = [RAW_CATEGORY, MINED_CATEGORY]
@@ -1895,16 +1856,18 @@ def _library_clips_for_class(
         clip_kind = _clip_kind_for_rule(rule)
         channel_index = _channel_index_for_rule(rule)
         for clip in candidates:
+            if clip.review_status == PENDING_REVIEW_STATUS:
+                # Unreviewed runtime clips never train, even under a rule that
+                # asks for every review status (review F6).
+                continue
             if labels != [None] and clip.label not in labels:
                 continue
             if clip_kind is None:
-                # Per-channel splits are opt-in: a rule must explicitly request
-                # clip_kind=channel_split to include them, otherwise the mono
-                # split would double-count with the original. The explicit
-                # mono audio filter is the exception: it means every stored
-                # one-channel clip, including channel_split provenance.
-                mic_filter = str(rule.get("mic_filter") or "").strip().lower()
-                if clip.clip_kind == "channel_split" and mic_filter not in {"mono", "one", "one-channel", "one_channel"}:
+                # Split channels replace their multichannel original, so the
+                # two never double-count (see _default_channel_choice).
+                if split_parents is None:
+                    split_parents = _split_family(lib)
+                if not _default_channel_choice(clip, split_parents):
                     continue
             elif clip.clip_kind != clip_kind:
                 continue
@@ -2469,7 +2432,7 @@ def compose_dataset(
     """Build train.csv (the full train+val pool) / test.csv from data_library.
 
     Val is not composed here — sed.data.splits.split_pool_rows carves it out
-    of train.csv live, at train time, seeded by cfg.training.seed.
+    of train.csv live, at train time, seeded by cfg.dataset.split_seed.
 
     ``build_split_test`` gates the split-derived frozen test carve (see
     ``_resolve_split_frozen_test``): routine composition (the default) only
@@ -2523,11 +2486,9 @@ def compose_dataset(
     )
 
     selection = load_dataset_selection(layout)
-    selection, auto_changed = ensure_auto_mined_negative_rules(
+    selection, _auto_removed = remove_auto_mined_negative_rules(
         cfg, layout, selection, write=True
     )
-    if auto_changed:
-        log.info("updated automatic mined _negative source rules")
     n_classes = len(classes)
     by_class_train: dict[str, list[SourceClip]] = {}
     for i, c in enumerate(classes):
@@ -2667,7 +2628,7 @@ def compose_dataset(
 
     # No train/val split here: train.csv is the whole non-test pool. Val is
     # carved out live at train time (see sed.data.splits.split_pool_rows),
-    # seeded by cfg.training.seed — an ordinary, on-the-fly training-pipeline
+    # seeded by cfg.dataset.split_seed — an ordinary, on-the-fly training-pipeline
     # split, recomputed every run instead of pinned to compose time.
     train = pool_clips
     test = list(frozen_test_clips)
@@ -2675,8 +2636,8 @@ def compose_dataset(
     _preview_train, _preview_val, split_diagnostics = split_train_val_detailed(
         [c for c in train if c.origin not in derived_origins],
         [c for c in train if c.origin in derived_origins],
-        val_frac=float(getattr(cfg.dataset, "val_fraction", 0.15) or 0.15),
-        seed=int(getattr(cfg.training, "seed", 42) or 42),
+        val_frac=float(cfg.dataset.val_fraction),
+        seed=int(cfg.dataset.split_seed),
     )
     if has_frozen_test:
         log.info("  test: frozen clips — %d clips", len(test))

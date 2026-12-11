@@ -2,11 +2,11 @@
 
 Production with ``[inference] onset_gating_enabled`` scores exactly one window
 per onset the detector emits, so **the onset detector is a hard ceiling on
-system recall** — a clink it misses is one the model never sees — and it sets
-the false-alarm denominator, since FP/hour is ``onsets_per_hour × P(fire|onset)``.
-
-Neither number has ever been measured. This module runs just the gate (no model,
-no annotation) over recorded audio and reports both, plus the flux distribution
+system recall** — a clink it misses is one the model never sees. False alarms
+are counted per 1000 scored windows (onset clips), so this module reports how
+busy the gate is (scored windows per minute) rather than converting to a rate
+per hour. It runs just the gate (no model, no annotation) over recorded audio
+and reports the onset counts plus the flux distribution
 against the configured trigger threshold so ``[onset] mad_k`` / ``min_flux_db``
 can be tuned against evidence rather than guessed.
 
@@ -57,11 +57,11 @@ class OnsetScanResult:
         return len(self.merged_onsets_s)
 
     @property
-    def onsets_per_hour(self) -> float:
-        """The conversion factor between per-onset and per-hour false-alarm rates."""
+    def onsets_per_minute(self) -> float:
+        """Windows the model would score per minute (merged onsets)."""
         if self.duration_s <= 0:
             return 0.0
-        return self.merged_onset_count / self.duration_s * 3600.0
+        return self.merged_onset_count / self.duration_s * 60.0
 
     @property
     def merge_ratio(self) -> float:
@@ -191,9 +191,8 @@ def scan_files(
 def aggregate(results: list[OnsetScanResult]) -> dict:
     """Pool per-file scans into the numbers that matter downstream.
 
-    ``onsets_per_hour`` is the headline: it converts a
-    false-alarms-per-1000-onsets figure (which has an observable denominator on
-    a clip corpus) into FP/hour (which does not, until this is measured).
+    ``onsets_per_minute`` is how many windows the model scores — i.e. how many
+    false-alarm opportunities per minute a per-1000 budget applies to.
     """
     total_s = sum(r.duration_s for r in results)
     merged = sum(r.merged_onset_count for r in results)
@@ -208,7 +207,7 @@ def aggregate(results: list[OnsetScanResult]) -> dict:
         "duration_s": total_s,
         "raw_onsets": raw,
         "merged_onsets": merged,
-        "onsets_per_hour": (merged / total_s * 3600.0) if total_s > 0 else 0.0,
+        "onsets_per_minute": (merged / total_s * 60.0) if total_s > 0 else 0.0,
         "merge_ratio": (raw / merged) if merged else 0.0,
         "median_interval_s": float(np.median(intervals)) if intervals else None,
     }

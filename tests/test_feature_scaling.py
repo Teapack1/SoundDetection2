@@ -32,7 +32,8 @@ def _fit_env(tmp_path, *, seconds=1.0, sr=32000, clips_per_group=3):
     layout = types.SimpleNamespace(dataset_dir=dataset)
     cfg = types.SimpleNamespace(
         training=types.SimpleNamespace(seed=42),
-        dataset=types.SimpleNamespace(val_fraction=0.15),
+        dataset=types.SimpleNamespace(val_fraction=0.15, split_seed=42),
+        onset=types.SimpleNamespace(preroll_ms=120),
     )
     return cfg, layout
 
@@ -200,30 +201,37 @@ def test_build_feature_extractor_rejects_stale_band_vectors():
 # --- loader parity (fix C) ---------------------------------------------------
 
 
-def test_stats_loader_matches_training_loader_center_crop_and_channel(tmp_path):
-    """The fit must see exactly what SedDataset._load feeds training: first
-    channel and a deterministic center crop — not the preview loader's
-    head-crop + channel mean."""
+def test_stats_loader_matches_the_training_loader(tmp_path):
+    """The fit must see exactly what SedDataset._load feeds training: the
+    triggering microphone's channel and the onset-aligned crop — not the
+    preview loader's head-crop + channel mean."""
+    import json
+
     from sed.data.feature_stats import load_training_window
+    from sed.data.training_window import load_training_window as training_loader
 
     sr = 32000
     rng = np.random.default_rng(9)
     stereo = np.stack([
         rng.standard_normal(sr).astype(np.float32) * 0.1,
-        rng.standard_normal(sr).astype(np.float32) * 0.9,
+        rng.standard_normal(sr).astype(np.float32) * 0.2,
     ], axis=1)
     p = tmp_path / "stereo.wav"
     sf.write(str(p), stereo, sr)
+    p.with_suffix(".json").write_text(json.dumps({
+        "recorded_channels": [0, 1], "triggered_channels": [1], "onset_offset_s": 0.5,
+    }))
 
-    window_seconds = 0.4
-    got = load_training_window(p, sr, window_seconds)
+    window_seconds, lead_in = 0.4, 0.12
+    got = load_training_window(p, sr, window_seconds, lead_in)
 
-    from sed.data.augment import _ensure_length
-    expected = _ensure_length(stereo[:, 0], int(round(window_seconds * sr)))
-    # atol covers the int16 quantization of the written WAV
-    np.testing.assert_allclose(got, expected, atol=1e-4)
-    # and it is NOT the head crop the preview loader takes
-    assert not np.allclose(got, stereo[: int(window_seconds * sr), 0], atol=1e-4)
+    expected, offset = training_loader(p, sr, window_seconds, lead_in)
+    np.testing.assert_allclose(got, expected)
+    assert offset == pytest.approx(0.38, abs=1e-3)
+    start = int(round(0.38 * sr))
+    # atol covers the int16 quantization of the written WAV: column 1 (the
+    # triggering mic), cropped around the onset.
+    np.testing.assert_allclose(got, stereo[start:start + int(0.4 * sr), 1], atol=1e-4)
 
 
 # --- fitting -----------------------------------------------------------------
@@ -338,7 +346,7 @@ def test_per_band_welford_and_percentiles_match_direct_numpy(tmp_path):
     sample = balanced_stats_rows(train_rows, limit=64, seed=42)
     ex = MelExtractor(n_mels=64, standardize=True, standardize_mean=0.0, standardize_std=1.0)
     values = ex(np.stack([
-        load_training_window(r["path"], 32000, 1.0) for r in sample
+        load_training_window(r["path"], 32000, 1.0, 0.12) for r in sample
     ], axis=0))
     values = values.numpy() if hasattr(values, "numpy") else np.asarray(values)
     direct_mean = values.transpose(1, 0, 2).reshape(64, -1).mean(axis=1)
@@ -436,7 +444,7 @@ def test_scaling_drift_separates_a_fitting_dataset_from_a_shifted_one(tmp_path):
         rows = list(csv.DictReader(f))
     probe = _drift_cfg({"mean": [0.0] * 64, "std": [1.0] * 64})
     values = _as_numpy(_bare_extractor(probe.features, 32000)(
-        np.stack([load_training_window(r["path"], 32000, 1.0) for r in rows])
+        np.stack([load_training_window(r["path"], 32000, 1.0, 0.12) for r in rows])
     ))
     mean = [round(float(v), 6) for v in values.mean(axis=(0, 2))]
     std = [round(float(max(v, 1e-3)), 6) for v in values.std(axis=(0, 2))]

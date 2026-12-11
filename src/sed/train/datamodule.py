@@ -6,8 +6,9 @@ by ``sed dataset augment`` — the augmented WAVs are referenced as ordinary
 rows in ``train.csv``, so there is no runtime augmentation here.
 
 ``train.csv`` is the whole train+val pool (no val.csv is composed): ``setup``
-splits it into train/val live, on the fly, seeded by ``cfg.training.seed`` —
-an ordinary part of the training procedure, not a project-level artifact.
+splits it into train/val live, on the fly, seeded by ``cfg.dataset.split_seed``
+(independent of the training seed) — an ordinary part of the training
+procedure, not a project-level artifact.
 Only the frozen test set (``test.csv``) is built ahead of time, in the
 Library tab.
 
@@ -35,16 +36,11 @@ import torch
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from sed.audio.features import build_feature_extractor, window_sample_count
-from sed.audio.resample import resample_audio
 from sed.config import Config, ProjectLayout
-from sed.data.augment import _ensure_length
+from sed.data.training_window import confirmed_intervals, load_training_window, read_sidecar
 from sed.train.objective import is_single_label_loss
 
 log = logging.getLogger(__name__)
-
-# Distinguishes "not analysed yet" from "analysed, no transient found" in the
-# per-clip onset cache — None is a real, cacheable answer.
-_UNSET = object()
 
 def _uses_class_balancing(cfg: Config) -> bool:
     """Whether this supervised run uses the unified balanced sampler."""
@@ -304,8 +300,8 @@ class SedDataset(Dataset):
         # runtime scores — instead of centring the clip, which would crop the
         # event out of most recordings. Locating a transient costs ~30 ms, so
         # results are memoized per clip for the life of the (persistent) worker.
-        self._lead_in_n = int(round(cfg.window_lead_in_s() * cfg.model.sample_rate))
         self._onset_cache: dict[str, int | None] = {}
+        self._meta_cache: dict[str, dict] = {}
         # Analysis geometry must follow this run's feature config, not the
         # EfficientAT defaults the augmenter module was last left on.
         from sed.data.augment import set_augment_features
@@ -337,16 +333,16 @@ class SedDataset(Dataset):
         # the verified MelExtractor; linear/PCEN use FeatureExtractor.
         self.mel = build_feature_extractor(cfg)
 
+    def _meta(self, path: str) -> dict:
+        """Sidecar of one clip, read once per worker."""
+        meta = self._meta_cache.get(path)
+        if meta is None:
+            meta = read_sidecar(path)
+            self._meta_cache[path] = meta
+        return meta
+
     def _intervals(self, path: str) -> list[dict]:
-        sidecar = Path(path).with_suffix(".json")
-        if not sidecar.exists():
-            return []
-        try:
-            raw = json.loads(sidecar.read_text(encoding="utf-8"))
-        except Exception:
-            return []
-        return [row for row in (raw.get("event_intervals") or [])
-                if isinstance(row, dict) and bool(row.get("confirmed"))]
+        return confirmed_intervals(self._meta(path))
 
     def _has_frame_target(self, row: dict[str, str]) -> bool:
         if row.get("class_name") in self.negative_role_classes:
@@ -391,117 +387,23 @@ class SedDataset(Dataset):
             )
         return skipped
 
-    def _onset_sample(self, wave: np.ndarray, path: str) -> int | None:
-        """Sample index of the clip's triggering transient, or None if unknown.
-
-        Three sources, best first:
-
-        1. A human-confirmed event interval. If someone has annotated where the
-           event is, that beats anything inferred — and it keeps the window and
-           the frame targets derived from the same annotation consistent.
-        2. ``onset_offset_s`` from the sidecar. The recorder knows exactly where
-           it placed the onset (it is the preroll it drew), so this is free and
-           exact for anything recorded since that field was added.
-        3. The spectral-flux detector the augmenter uses to place its SNR
-           window. Costs ~30 ms per clip, which is why results are memoized:
-           dataloader workers are persistent, so a clip is analysed at most once
-           per run.
-        """
-        cached = self._onset_cache.get(path, _UNSET)
-        if cached is not _UNSET:
-            return cached
-
-        offset_s = self._annotated_onset_offset(path)
-        if offset_s is None:
-            offset_s = self._sidecar_onset_offset(path)
-        if offset_s is None:
-            try:
-                from sed.data.augment import _frame_to_sample, _locate_transient_frame
-
-                sr = int(self.cfg.model.sample_rate)
-                frame = _locate_transient_frame(wave, sr)
-                onset = int(_frame_to_sample(frame, sr))
-            except Exception as exc:  # noqa: BLE001 — fall back to the centre crop
-                log.warning(
-                    "could not locate the transient in %s (%s: %s); "
-                    "falling back to a centre crop",
-                    path, type(exc).__name__, _safe_exception_message(exc),
-                )
-                onset = None
-        else:
-            onset = int(round(offset_s * float(self.cfg.model.sample_rate)))
-
-        self._onset_cache[path] = onset
-        return onset
-
-    def _annotated_onset_offset(self, path: str) -> float | None:
-        """Onset of the earliest human-confirmed event interval, if any."""
-        onsets = []
-        for interval in self._intervals(path):
-            try:
-                onsets.append(float(interval["onset_s"]))
-            except (KeyError, TypeError, ValueError):
-                continue
-        return min(onsets) if onsets else None
-
-    def _sidecar_onset_offset(self, path: str) -> float | None:
-        sidecar = Path(path).with_suffix(".json")
-        if not sidecar.exists():
-            return None
-        try:
-            raw = json.loads(sidecar.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001 — an unreadable sidecar just means "unknown"
-            return None
-        value = raw.get("onset_offset_s")
-        try:
-            return float(value) if value is not None else None
-        except (TypeError, ValueError):
-            return None
-
-    def _crop_start(self, wave: np.ndarray, path: str) -> int:
-        """First sample of the model window inside a (possibly longer) clip.
-
-        The window is placed so the transient sits ``cfg.window_lead_in_s()``
-        into it — the same geometry the onset-gated runtime scores, so the model
-        never sees a framing in training that it will not see in the venue.
-
-        This matters far more than it looks: clips are recorded with a randomized
-        preroll spread across the whole clip, so a centre crop of a window
-        shorter than the recording cuts the transient out entirely for most of
-        them. On this project's own library, centre-cropping a 0.4 s window lost
-        the transient in 52% of positive clips.
-        """
-        excess = len(wave) - self.target_n
-        if excess <= 0:
-            return 0
-        onset_sample = self._onset_sample(wave, path)
-        if onset_sample is None:
-            return excess // 2                      # nothing better to go on
-        return int(min(max(onset_sample - self._lead_in_n, 0), excess))
-
     def _load(self, path: str) -> tuple[np.ndarray, float]:
         """Return the window-fitted wave plus the crop offset in seconds.
 
-        Interval annotations are in original-clip time, so the frame-target
-        mapping must shift them left by this offset (0 for short/exact clips).
+        One shared definition (``sed.data.training_window``): the triggering
+        microphone's channel, resampled, cropped so the onset sits
+        ``cfg.window_lead_in_s()`` into the window — the geometry the
+        onset-gated runtime scores. Interval annotations are in original-clip
+        time, so the frame-target mapping shifts them by the crop offset.
         """
-        try:
-            data, sr = sf.read(path, dtype="float32", always_2d=True)
-        except Exception as exc:
-            raise RuntimeError(
-                f"failed to read audio {path!r}: "
-                f"{type(exc).__name__}: {_safe_exception_message(exc)}"
-            ) from exc
-        if data.shape[0] == 0:
-            raise RuntimeError(f"failed to read audio {path!r}: empty audio")
-        wave = data[:, 0]
-        if sr != self.cfg.model.sample_rate:
-            wave = resample_audio(wave, orig_sr=sr, target_sr=self.cfg.model.sample_rate)
-        start = self._crop_start(wave, path)
-        crop_offset_s = start / float(self.cfg.model.sample_rate)
-        if len(wave) > self.target_n:
-            wave = wave[start:start + self.target_n]
-        return _ensure_length(wave, self.target_n), crop_offset_s
+        return load_training_window(
+            path,
+            int(self.cfg.model.sample_rate),
+            float(self.cfg.features.window_seconds),
+            self.cfg.window_lead_in_s(),
+            meta=self._meta(path),
+            onset_cache=self._onset_cache,
+        )
 
     def __getitem__(self, idx: int):
         row = self.rows[idx]
@@ -578,15 +480,18 @@ class SedDataModule(lightning.LightningDataModule):
         self.classes: list[str] = meta["classes"]
 
         # Val is not a compose-time artifact: it's carved live out of the
-        # train+val pool (train.csv) here, at train start, seeded by the run's
-        # training seed — an ordinary training-pipeline split, recomputed
-        # every run rather than pinned to whatever the dataset looked like
-        # when it was last composed.
+        # train+val pool (train.csv) here, at train start, seeded by
+        # dataset.split_seed — deliberately NOT the training seed, so seed
+        # replicates vary only the initialisation and data order while every
+        # replicate is scored on the same validation clips.
         from sed.data.splits import split_pool_rows_detailed
         pool_rows = _read_csv_rows(self.dataset_dir / "train.csv")
-        val_fraction = float(getattr(self.cfg.dataset, "val_fraction", 0.15) or 0.15)
+        # 0.0 is a legal choice (train on everything, no validation), so the
+        # configured value is used as-is — never replaced by a default.
         train_rows, val_rows, self.split_diagnostics = split_pool_rows_detailed(
-            pool_rows, val_frac=val_fraction, seed=self.cfg.training.seed,
+            pool_rows,
+            val_frac=float(self.cfg.dataset.val_fraction),
+            seed=int(self.cfg.dataset.split_seed),
         )
         self.split_modes = dict(self.split_diagnostics.get("modes") or {})
 

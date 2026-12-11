@@ -97,8 +97,19 @@ class RealtimeInference:
         detection_classes: set[str] | None = None,
         live_monitor: bool = False,
         model_precision: str | None = None,
+        max_consecutive_errors: int = 10,
     ):
+        problem = cfg.inference.trigger_mode_problem()
+        if problem is not None:
+            raise ValueError(f"refusing to start inference: {problem}")
         self.cfg = cfg
+        # Supervision (review F1): a window that raises is logged and skipped;
+        # this many failures in a row means the loop is broken, so it stops
+        # and sets `failed` for the run loop's health check, which exits the
+        # process non-zero so systemd restarts it.
+        self.max_consecutive_errors = max(1, int(max_consecutive_errors))
+        self.failed: str | None = None
+        self._consecutive_errors = 0
         self.layout = ProjectLayout(project_id)
         # Live monitor wants probabilities refreshed every hop; the edge service
         # (no monitor) keeps onset-only scoring so silence costs no inference.
@@ -152,7 +163,7 @@ class RealtimeInference:
         # across mics. So "any mic detects → trigger" is enforced naturally.
         # Per-class thresholds come from [targets].<cls>.threshold, falling back to
         # legacy [thresholds] then inference.default_threshold (Config helper).
-        # Built through the shared factory so offline replay and FP/h
+        # Built through the shared factory so offline replay and FP/1000
         # calibration decide exactly as production does — including the
         # onset-gating override that switches temporal consensus off.
         self.arbiter = _build_arbiter(
@@ -192,6 +203,12 @@ class RealtimeInference:
         # settings that recorded/trained the data, so live onsets match.
         self._pending_onsets: collections.deque[int] = collections.deque()
         self._onset_lock = threading.Lock()
+        # Review F2: after a device dropout the detectors and resamplers start
+        # over (their filter history belongs to the old stream). The ring keeps
+        # its sample clock, so onsets found after the reset are offset by the
+        # ring index of the join.
+        self._onset_base_idx = 0
+        self._onset_gap_seen: int | None = None
         on_block_cb: Callable[[np.ndarray, int], None] | None = None
         if self.onset_gating:
             from sed.audio.onset import OnsetMerger, StreamingSuperflux
@@ -289,6 +306,15 @@ class RealtimeInference:
             "last_trigger": None,    # {"class", "conf", "ts", "mined"} of the most recent fire
             "last_detection": None,  # operator-facing alias with mic/level detail
             "last_mined": None,      # {"class", "ts", "path"} of the most recent saved clip
+            # Supervision counters (see RuntimeHealth): loop_heartbeat advances
+            # on every loop iteration, scored or not; loop_errors counts
+            # windows that raised; output_errors counts trigger/mining
+            # callbacks that raised (detection continues past those).
+            "loop_heartbeat": None,
+            "loop_errors": 0,
+            "output_errors": 0,
+            "last_loop_error": None,
+            "last_window_ts": None,
         }
 
     def _initial_mic_status(self, channel: int, order_index: int) -> dict:
@@ -342,6 +368,14 @@ class RealtimeInference:
     # ---- loop -------------------------------------------------------------
 
     def _loop(self) -> None:
+        """Thread entry: run the loop and record why it ended, if it crashed."""
+        try:
+            self._run_loop()
+        except Exception as exc:  # noqa: BLE001 — recorded in `failed`; the run loop exits
+            self.failed = f"inference loop crashed: {type(exc).__name__}: {exc}"
+            log.exception("inference loop crashed")
+
+    def _run_loop(self) -> None:
         """Unified inference loop.
 
         Two cadences share one thread (and one OpenVINO infer request):
@@ -365,6 +399,9 @@ class RealtimeInference:
         do_display = (not self.onset_gating) or self.live_monitor
         next_idx = self.capture.ring.write_idx       # absolute end-sample of next display frame
         while not self._stop.is_set():
+            self.stats["loop_heartbeat"] = time.monotonic()
+            if self.failed is not None:
+                return
             did_work = False
             now_idx = self.capture.ring.write_idx
 
@@ -378,7 +415,7 @@ class RealtimeInference:
                         log.debug("onset window read failed: %s", e)
                         continue
                     self.stats["onset_windows"] += 1
-                    self._process_window(channel_waves, trigger=True)
+                    self._process_window_supervised(channel_waves, trigger=True)
                     did_work = True
 
             if do_display and now_idx - next_idx >= self.hop_input_n:
@@ -391,7 +428,9 @@ class RealtimeInference:
                 except ValueError as e:
                     log.warning("ring read failed: %s", e)
                 else:
-                    self._process_window(channel_waves, trigger=not self.onset_gating)
+                    self._process_window_supervised(
+                        channel_waves, trigger=not self.onset_gating
+                    )
                 did_work = True
 
             if not did_work:
@@ -415,6 +454,46 @@ class RealtimeInference:
             self.capture.ring.read_window(window_start, self.window_input_n, channel=ch)
             for ch in self.active_channels
         ]
+
+    def _process_window_supervised(
+        self, channel_waves: list[np.ndarray], *, trigger: bool
+    ) -> None:
+        """Run `_process_window`, surviving per-window failures.
+
+        One bad window (a feature or backend error) is logged with its
+        traceback, counted and skipped. `max_consecutive_errors` failures in a
+        row mean the loop cannot score anything: it records why in `failed`
+        and stops, and the run loop exits so systemd restarts the service.
+        """
+        try:
+            self._process_window(channel_waves, trigger=trigger)
+        except Exception as exc:  # noqa: BLE001 — counted, logged and escalated below
+            self._consecutive_errors += 1
+            self.stats["loop_errors"] += 1
+            self.stats["last_loop_error"] = f"{type(exc).__name__}: {exc}"
+            n = self.stats["loop_errors"]
+            if n <= 5 or n % 100 == 0:
+                log.exception("scoring a window failed (%d so far)", n)
+            if self._consecutive_errors >= self.max_consecutive_errors:
+                self.failed = (
+                    f"{self._consecutive_errors} consecutive windows failed; "
+                    f"last error {self.stats['last_loop_error']}"
+                )
+                log.error("inference loop stopping: %s", self.failed)
+            return
+        self._consecutive_errors = 0
+        self.stats["last_window_ts"] = time.monotonic()
+
+    def _call_output(self, name: str, fn, *args):
+        """Call a trigger/frame/mining callback; an output failure never stops detection."""
+        try:
+            return fn(*args)
+        except Exception:  # noqa: BLE001 — logged and counted; detection continues
+            self.stats["output_errors"] += 1
+            n = self.stats["output_errors"]
+            if n <= 5 or n % 100 == 0:
+                log.exception("%s callback failed (%d output errors so far)", name, n)
+            return None
 
     def _process_window(self, channel_waves: list[np.ndarray], *, trigger: bool) -> None:
         """Audio stats + amplitude gate + scoring for one window.
@@ -444,7 +523,7 @@ class RealtimeInference:
             self.stats["last_smoothed"] = zero_probs
             self._clear_mic_score_status()
             if self._on_frame is not None:
-                self._on_frame(zero_probs)
+                self._call_output("frame", self._on_frame, zero_probs)
             return
 
         prob_dict, probs_per_mic = self._score_window(channel_waves)
@@ -459,7 +538,7 @@ class RealtimeInference:
             self.stats["last_probs"] = prob_dict
             self.stats["last_smoothed"] = dict(prob_dict)
             if self._on_frame is not None:
-                self._on_frame(prob_dict)
+                self._call_output("frame", self._on_frame, prob_dict)
 
     def _score_window(
         self, channel_waves: list[np.ndarray]
@@ -579,7 +658,7 @@ class RealtimeInference:
         self.stats["last_probs"] = prob_dict
         self.stats["last_smoothed"] = smoothed
         if self._on_frame is not None:
-            self._on_frame(prob_dict)
+            self._call_output("frame", self._on_frame, prob_dict)
         emitted_detection_classes: set[str] = set()
         if ev is not None:
             self.stats["triggers"] += 1
@@ -595,7 +674,8 @@ class RealtimeInference:
             ev.min_dbfs = min_dbfs
             ev.best_channel = best_mic
             if self._on_detection is not None:
-                mined_path = self._on_detection(
+                mined_path = self._call_output(
+                    "mining", self._on_detection,
                     self._runtime_detection(
                         ev.class_name,
                         ev.confidence,
@@ -635,7 +715,7 @@ class RealtimeInference:
                 "mined": ev.mined_path,
             }
             if self._on_trigger is not None:
-                self._on_trigger(ev)
+                self._call_output("trigger", self._on_trigger, ev)
 
         if self._on_detection is not None and self.detection_classes:
             cooldown = self.cfg.mining.min_interval_ms / 1000.0
@@ -653,7 +733,8 @@ class RealtimeInference:
                 self._mining_last_ts[cls] = now_ts
                 ci = self.classes.index(cls)
                 best_mic_i = int(np.argmax(probs_per_mic[:, ci]))
-                mined_path = self._on_detection(
+                mined_path = self._call_output(
+                    "mining", self._on_detection,
                     self._runtime_detection(
                         cls,
                         score,
@@ -702,6 +783,10 @@ class RealtimeInference:
         transient are collapsed via `_onset_cooldown_n`.
         """
         try:
+            capture = getattr(self, "capture", None)
+            gap = capture.ring.discontinuity_idx if capture is not None else None
+            if gap is not None and gap != self._onset_gap_seen:
+                self._reset_onset_state(gap)
             new_onsets: list[int] = []
             for det, rs, ch in zip(
                 self._onset_detectors, self._onset_resamplers, self.active_channels
@@ -714,7 +799,7 @@ class RealtimeInference:
                 self._update_mic_onset_status(det, ch, events)
                 for ev in events:
                     new_onsets.append(
-                        model_rate_index(
+                        self._onset_base_idx + model_rate_index(
                             ev.sample_idx, self.feature_sample_rate, self.record_sample_rate
                         )
                     )
@@ -724,6 +809,29 @@ class RealtimeInference:
                 self._pending_onsets.extend(self._onset_merger.push(new_onsets))
         except Exception:  # noqa: BLE001 — never let the audio callback die
             log.exception("onset block callback failed")
+
+    def _reset_onset_state(self, gap_idx: int) -> None:
+        """Start onset detection over at a device dropout (audio thread).
+
+        Filter and median history from before the gap would put a false onset
+        at the join and judge new audio against an old baseline. Onsets still
+        queued from before the gap would read windows that span it.
+        """
+        for rs in self._onset_resamplers:
+            rs.reset()
+        for det in self._onset_detectors:
+            det.reset()
+        self._onset_merger.reset()
+        with self._onset_lock:
+            dropped = len(self._pending_onsets)
+            self._pending_onsets.clear()
+        self._onset_base_idx = int(gap_idx)
+        self._onset_gap_seen = int(gap_idx)
+        self.stats["audio_dropouts"] = int(self.stats.get("audio_dropouts", 0)) + 1
+        log.warning(
+            "audio input reconnected; onset detection restarted%s",
+            f" ({dropped} queued onset(s) dropped)" if dropped else "",
+        )
 
     def _update_mic_onset_status(self, detector, channel: int, events: list) -> None:
         mic_status = self.stats.get("mic_status", {})

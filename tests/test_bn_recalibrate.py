@@ -154,3 +154,54 @@ def test_recalibration_is_noop_for_models_without_batchnorm(tmp_path, monkeypatc
 
     assert info == {"checkpoint": None, "bn_layers": 0, "batches": 0, "samples": 0}
     assert not list(model_dir.glob("*_bnrecal.ckpt"))
+
+
+# ---- review F5 guards --------------------------------------------------------
+
+
+def test_recalibration_is_refused_when_batchnorm_was_frozen(tmp_path, monkeypatch):
+    cfg, model_dir = _seed_run(tmp_path, monkeypatch)
+    cfg.training.freeze_batchnorm = True
+    ckpt = model_dir / "checkpoint_best_epoch-001.ckpt"
+
+    with pytest.raises(ValueError, match="freeze_batchnorm"):
+        recalibrate_batchnorm(cfg, "p", checkpoint_path=ckpt, num_batches=1)
+    assert not list(model_dir.glob("*_bnrecal.ckpt"))
+
+    # An explicit experiment can still run it.
+    info = recalibrate_batchnorm(
+        cfg, "p", checkpoint_path=ckpt, num_batches=1, allow_frozen_bn=True,
+    )
+    assert info["checkpoint"] is not None
+
+
+def test_recalibration_reads_train_rows_only(tmp_path, monkeypatch):
+    cfg, model_dir = _seed_run(tmp_path, monkeypatch)
+    cfg.training.batch_size = 8
+    dataset_dir = model_dir / "dataset"
+    with open(dataset_dir / "train.csv", newline="", encoding="utf-8") as f:
+        pool = list(csv.DictReader(f))
+    assert len(pool) == 4
+
+    # An explicit train split wins.
+    ckpt = model_dir / "checkpoint_best_epoch-001.ckpt"
+    info = recalibrate_batchnorm(cfg, "p", checkpoint_path=ckpt, num_batches=5, rows=pool[:2])
+    assert info["samples"] == 2
+
+    # Without one, the rows the run's val.csv held out are excluded.
+    with open(dataset_dir / "val.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(pool[0].keys()))
+        w.writeheader()
+        w.writerow(pool[3])
+    info = recalibrate_batchnorm(cfg, "p", checkpoint_path=ckpt, num_batches=5)
+    assert info["samples"] == 3
+
+
+def test_recalibrated_checkpoint_is_kept_only_if_validation_does_not_drop():
+    from sed.train.bn_recalibrate import keep_recalibrated
+
+    assert keep_recalibrated(0.80, 0.81) is True
+    assert keep_recalibrated(0.80, 0.80) is True
+    assert keep_recalibrated(0.80, 0.42) is False
+    # No validation score to compare (no val split): keep the requested pass.
+    assert keep_recalibrated(None, 0.5) is True

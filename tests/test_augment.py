@@ -375,7 +375,9 @@ def test_overlay_mix_records_transient_aligned_reference():
 
     assert mixed.shape == sig.shape
     assert params["snr_reference"] == "transient_window_aligned"
-    assert 0 <= 15000 - params["transient_sample"] < 3200
+    # The reference is the onset itself (within one 10 ms hop), not the start
+    # of a 100 ms window that merely contains it.
+    assert abs(params["transient_sample"] - 15000) <= 320
     assert params["transient_window_frames"] == 10
 
 

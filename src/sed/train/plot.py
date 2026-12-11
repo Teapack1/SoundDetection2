@@ -19,68 +19,50 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from sed.train.lit_module import (
-    FIXED_SELECTION_RECALL_FLOOR,
-    FIXED_SELECTION_THRESHOLD,
     VAL_FIXED_FP_KEY,
     VAL_FIXED_NEGATIVE_COUNT_KEY,
     VAL_FIXED_NEGATIVE_TRIGGER_COUNT_KEY,
     VAL_FIXED_RECALL_KEY,
+    VAL_SELECTION_FALLBACK_KEY,
+    VAL_SELECTION_KEY,
 )
 
 log = logging.getLogger(__name__)
 
 
-SUPERVISED_SELECTION_POLICY_NAME = "fixed_threshold_false_positive"
+SUPERVISED_SELECTION_POLICY_NAME = "operating_curve_band_pauc"
 
 
 def supervised_selection_policy() -> dict:
     """Serializable contract used by checkpointing, reports, and manifests."""
     return {
         "name": SUPERVISED_SELECTION_POLICY_NAME,
-        "threshold": FIXED_SELECTION_THRESHOLD,
-        "target_recall_floor": FIXED_SELECTION_RECALL_FLOOR,
-        "eligibility": (
-            f"{VAL_FIXED_RECALL_KEY}>={FIXED_SELECTION_RECALL_FLOOR}"
+        "metric": VAL_SELECTION_KEY,
+        "definition": (
+            "normalised partial AUC of macro recall over firing classes (correct "
+            "class required) vs false fires per 1000 non-target clips "
+            "(negatives + suppressor near-misses), log-integrated over the band "
+            "the validation negatives can resolve, with the runtime negative "
+            "veto, margin and suppressor abstention applied"
         ),
-        "decision_contract": "runtime_winner_negative_veto_margin_abstention",
-        "eligible_order": [
-            f"min:{VAL_FIXED_FP_KEY}",
-            "max:val/ap_macro_targets",
-            "min:val/loss",
-        ],
-        "fallback_order": [
-            f"max:{VAL_FIXED_RECALL_KEY}",
-            f"min:{VAL_FIXED_FP_KEY}",
-            "max:val/ap_macro_targets",
-            "min:val/loss",
-        ],
-        "no_negative_clips": (
-            f"{VAL_FIXED_FP_KEY}=0.0 and {VAL_FIXED_NEGATIVE_COUNT_KEY}=0"
-        ),
+        "fallback": "val/ap_macro_targets when validation lacks negatives or targets",
+        "order": [f"max:{VAL_SELECTION_KEY}", "max:val/ap_macro_targets", "min:val/loss"],
+        "early_stopping": f"max:{VAL_SELECTION_KEY}",
     }
 
 
 def supervised_selection_rank(metrics: dict[str, float]) -> tuple | None:
     """Return a lexicographic rank (larger wins) for one supervised epoch."""
     try:
-        recall = float(metrics[VAL_FIXED_RECALL_KEY])
-        false_triggers = float(metrics[VAL_FIXED_FP_KEY])
+        score = float(metrics[VAL_SELECTION_KEY])
         target_ap = float(metrics["val/ap_macro_targets"])
         val_loss = float(metrics["val/loss"])
     except (KeyError, TypeError, ValueError):
         return None
-    values = (recall, false_triggers, target_ap, val_loss)
+    values = (score, target_ap, val_loss)
     if not all(float("-inf") < value < float("inf") for value in values):
         return None
-    # Lightning/CSV may have serialized a float32 ratio (for example 19/20) a
-    # few ulps below its mathematical value. Treat that representation as the
-    # exact inclusive floor promised by the policy.
-    eligible = recall >= FIXED_SELECTION_RECALL_FLOOR - 1e-7
-    if eligible:
-        # Recall only gates eligibility.  Once the floor is met, operational
-        # false triggers dominate all further quality comparisons.
-        return (1, -false_triggers, target_ap, -val_loss)
-    return (0, recall, -false_triggers, target_ap, -val_loss)
+    return (round(score, 6), target_ap, -val_loss)
 
 
 def _read_epoch_series(metrics_csv: Path, columns: list[str]) -> dict[str, dict[int, float]]:
@@ -190,6 +172,8 @@ def summarize_training_metrics(metrics_csv: Path) -> dict:
         "val/byol_score",
         "val/f1_macro_targets",
         "val/ap_macro_targets",
+        VAL_SELECTION_KEY,
+        VAL_SELECTION_FALLBACK_KEY,
         VAL_FIXED_RECALL_KEY,
         VAL_FIXED_FP_KEY,
         VAL_FIXED_NEGATIVE_COUNT_KEY,
@@ -208,6 +192,8 @@ def summarize_training_metrics(metrics_csv: Path) -> dict:
             "val_byol_score": series.get("val/byol_score", {}).get(epoch),
             "val_f1_macro_targets": series.get("val/f1_macro_targets", {}).get(epoch),
             "val_ap_macro_targets": series.get("val/ap_macro_targets", {}).get(epoch),
+            "val_selection_score": series.get(VAL_SELECTION_KEY, {}).get(epoch),
+            "val_selection_score_fallback": series.get(VAL_SELECTION_FALLBACK_KEY, {}).get(epoch),
             "val_recall_macro_targets_at_0_9": series.get(VAL_FIXED_RECALL_KEY, {}).get(epoch),
             "val_positive_triggers_per_1000_negatives_at_0_9": series.get(
                 VAL_FIXED_FP_KEY, {}
@@ -223,40 +209,31 @@ def summarize_training_metrics(metrics_csv: Path) -> dict:
     loss_map = series.get("val/loss", {})
     acc_map = series.get("val/accuracy", {})
     ap_map = series.get("val/ap_macro_targets", {})
-    fixed_recall_map = series.get(VAL_FIXED_RECALL_KEY, {})
-    fixed_fp_map = series.get(VAL_FIXED_FP_KEY, {})
+    selection_map = series.get(VAL_SELECTION_KEY, {})
     best_epoch = None
     selection_policy = None
-    supervised_epochs = sorted(
-        set(loss_map) & set(ap_map) & set(fixed_recall_map) & set(fixed_fp_map)
-    )
+    supervised_epochs = sorted(set(loss_map) & set(ap_map) & set(selection_map))
     if supervised_epochs:
         selection_policy = supervised_selection_policy()
-        monitor, mode = VAL_FIXED_RECALL_KEY, "lexicographic"
-        tiebreak = f"{VAL_FIXED_FP_KEY}, val/ap_macro_targets, val/loss"
+        monitor, mode = VAL_SELECTION_KEY, "max"
+        tiebreak = "val/ap_macro_targets, val/loss"
         best_rank = None
         for epoch in supervised_epochs:
-            candidate = {
-                VAL_FIXED_RECALL_KEY: fixed_recall_map[epoch],
-                VAL_FIXED_FP_KEY: fixed_fp_map[epoch],
+            candidate_rank = supervised_selection_rank({
+                VAL_SELECTION_KEY: selection_map[epoch],
                 "val/ap_macro_targets": ap_map[epoch],
                 "val/loss": loss_map[epoch],
-            }
-            candidate_rank = supervised_selection_rank(candidate)
+            })
             if candidate_rank is None:
                 continue
-            if best_epoch is None or best_rank is None:
+            if best_rank is None or candidate_rank > best_rank:
                 best_epoch = epoch
                 best_rank = candidate_rank
-                continue
-            if candidate_rank > best_rank:
-                best_epoch = epoch
-                best_rank = candidate_rank
-        score_map = fixed_recall_map
+        score_map = selection_map
     elif ap_map:
-        # Backward-compatible summary for metrics.csv files created before the
-        # fixed-threshold selection metrics were introduced.
-        # Selection follows ranking quality, not calibration: BCE overconfidence
+        # metrics.csv without a selection score (e.g. a run with no target AP
+        # logged by the curve). Selection follows ranking quality, not
+        # calibration: BCE overconfidence
         # inflates val/loss epochs before AP actually degrades. Ties break
         # toward the lower (better-calibrated) loss.
         monitor, mode, tiebreak = "val/ap_macro_targets", "max", "val/loss"
@@ -305,6 +282,10 @@ def summarize_training_metrics(metrics_csv: Path) -> dict:
             "train_loss": series.get("train/loss_epoch", {}).get(best_epoch),
             "val_f1_macro_targets": series.get("val/f1_macro_targets", {}).get(best_epoch),
             "val_ap_macro_targets": series.get("val/ap_macro_targets", {}).get(best_epoch),
+            "val_selection_score": series.get(VAL_SELECTION_KEY, {}).get(best_epoch),
+            "val_selection_score_fallback": series.get(
+                VAL_SELECTION_FALLBACK_KEY, {}
+            ).get(best_epoch),
             "val_recall_macro_targets_at_0_9": series.get(
                 VAL_FIXED_RECALL_KEY, {}
             ).get(best_epoch),
@@ -402,6 +383,9 @@ def plot_training_curves(metrics_csv: Path, out_png: Path, summary: dict | None 
             title += f" · val loss = {best_val_loss:.4f}"
         if best_val_acc is not None:
             title += f" · val acc = {best_val_acc:.3f}"
+        best_selection = (summary or {}).get("best", {}) or {}
+        if best_selection.get("val_selection_score") is not None:
+            title += f" · selection = {best_selection['val_selection_score']:.3f}"
         if best_fixed_recall is not None:
             title += f" · recall@0.9 = {best_fixed_recall:.3f}"
         if best_fixed_fp is not None:

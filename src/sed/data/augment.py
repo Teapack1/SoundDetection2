@@ -336,7 +336,7 @@ def _source_display_name(path: Path) -> str:
     return path.name
 
 
-def _derived_provenance(source: Path, augmentation_family: str) -> dict[str, str]:
+def _derived_provenance(source: Path, augmentation_family: str) -> dict[str, object]:
     """Provenance inherited by every variant made from ``source``.
 
     ``source_split_group`` is deliberately inherited recursively: generating a
@@ -344,6 +344,11 @@ def _derived_provenance(source: Path, augmentation_family: str) -> dict[str, str
     recording group.  Legacy sidecars did not carry these explicit fields, so
     their stable recording/group ids and finally their source stem provide a
     compatible fallback.
+
+    ``onset_offset_s`` is inherited too: a variant keeps its base clip's length
+    and timeline, so the base's recorder-exact onset is the variant's onset —
+    and training crops the window around it instead of re-detecting a
+    transient on the mixture, where the overlay's own transient could win.
     """
     meta: dict = {}
     try:
@@ -370,11 +375,18 @@ def _derived_provenance(source: Path, augmentation_family: str) -> dict[str, str
         or Path(prior_source).stem
         or source.stem
     )
-    return {
+    out: dict[str, object] = {
         "original_source": prior_source,
         "augmentation_family": str(augmentation_family or "derived"),
         "source_split_group": source_group,
     }
+    try:
+        onset = meta.get("onset_offset_s")
+        if onset is not None and float(onset) >= 0.0:
+            out["onset_offset_s"] = float(onset)
+    except (TypeError, ValueError):
+        pass
+    return out
 
 
 def _get_n_samples(rate: float, rng: random.Random) -> int:
@@ -400,10 +412,19 @@ def _draw_snr_db(
 
 
 def _load_native(path: Path) -> tuple[np.ndarray, int]:
-    """Load a WAV as mono float32 at its native sample rate."""
+    """Load a WAV as mono float32 at its native sample rate.
+
+    A multichannel recording contributes the microphone that triggered it —
+    the same channel training reads — never a downmix, which comb-filters
+    spaced microphones into a sound no single microphone ever heard.
+    """
     data, sr = sf.read(str(path), dtype="float32", always_2d=True)
-    wave = data.mean(axis=1) if data.shape[1] > 1 else data[:, 0]
-    return wave.astype(np.float32), sr
+    column = 0
+    if data.shape[1] > 1:
+        from sed.data.training_window import primary_audio_column, read_sidecar
+
+        column = primary_audio_column(read_sidecar(path), int(data.shape[1]))
+    return data[:, column].astype(np.float32), sr
 
 
 def _ensure_length(
@@ -548,8 +569,11 @@ def _locate_transient_frame(wave: np.ndarray, sr: int) -> int:
     a fine quiet glass onset can still win if it creates a sudden spectral
     change.
 
-    Uses a sliding 100 ms sum window to accumulate onset flux energy,
-    returning the starting frame index of the maximum energy window.
+    A sliding 100 ms sum picks the window holding the most onset flux (robust
+    against an isolated flux spike), and the onset is the first frame inside
+    that window reaching half of its peak flux. Returning the window *start*
+    instead lands up to ~90 ms before the event, because every window that
+    still contains the onset frame ties on the sum.
     """
     mel = _mel_magnitude(wave, sr)
     log_mel = np.log1p(mel)
@@ -582,7 +606,11 @@ def _locate_transient_frame(wave: np.ndarray, sr: int) -> int:
     for i in range(len(rolling_flux)):
         rolling_flux[i] = float(np.sum(weighted_flux[i : i + window_frames]))
 
-    return int(rolling_flux.argmax())
+    start = int(rolling_flux.argmax())
+    window = weighted_flux[start : start + window_frames]
+    if window.size == 0 or float(window.max()) <= 0.0:
+        return start
+    return start + int(np.flatnonzero(window >= 0.5 * float(window.max()))[0])
 
 
 # ---------------------------------------------------------------------------
@@ -975,6 +1003,7 @@ def _mix_with_scaled_noise(
 
     params = {
         "snr_db": float(snr_db),
+        "sample_rate": int(sample_rate) if sample_rate is not None else None,
         "effective_snr_db": effective_snr_db,
         "scale_noise_to_snr": bool(scale_noise_to_snr),
         "prevent_clipping": bool(prevent_clipping),
@@ -1177,7 +1206,33 @@ def _json_safe(value):
     return value
 
 
+def _derived_onset_offset_s(path: Path, sidecar: dict) -> float:
+    """Onset of a derived clip whose base carried no recorder onset.
+
+    The overlay mixer measured the onset on the *clean* base (the SNR
+    reference), so that is used when present; a base-only variant has no
+    overlay, so the written clip itself is safe to analyse.
+    """
+    params = sidecar.get("augmentation_params")
+    params = params if isinstance(params, dict) else {}
+    sample = params.get("transient_sample")
+    rate = params.get("sample_rate")
+    if sample is not None and rate:
+        return float(sample) / float(rate)
+    if params.get("overlay_source") or params.get("negative_source"):
+        source = Path(str(sidecar.get("original_source") or ""))
+        loaded = _load_native(source) if source.is_file() else None
+    else:
+        loaded = _load_native(path)
+    if loaded is None:
+        raise RuntimeError(f"cannot locate the onset of derived clip {path}")
+    wave, sr = loaded
+    return float(_frame_to_sample(_locate_transient_frame(wave, sr), sr)) / float(sr)
+
+
 def _write_sidecar(path: Path, sidecar: dict) -> None:
+    if sidecar.get("category") == DERIVED_CATEGORY and sidecar.get("onset_offset_s") is None:
+        sidecar["onset_offset_s"] = _derived_onset_offset_s(path, sidecar)
     if "augmented_at" not in sidecar:
         sidecar["augmented_at"] = datetime.now(UTC).isoformat()
     if sidecar.get("category") == DERIVED_CATEGORY and sidecar.get("augmentation_run_prefix"):

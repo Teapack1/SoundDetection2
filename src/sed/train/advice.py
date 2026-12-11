@@ -585,17 +585,15 @@ def training_advice(cfg, dataset: dict | None = None) -> list[dict]:
     freeze_bn = bool(getattr(training, "freeze_batchnorm", False))
     bn_recal = bool(getattr(training, "bn_recalibrate", False))
     mixup = float(getattr(training, "mixup_alpha", 0.0) or 0.0)
-    if freeze_bn and not bn_recal:
+    if freeze_bn and bn_recal:
         out.append({
-            "severity": "warn", "code": "frozen_bn_without_recalibration",
+            "severity": "info", "code": "bn_recalibration_skipped_with_frozen_bn",
             "message": (
-                "BatchNorm is frozen, so the exported model will normalize with running "
-                "statistics measured on the parent's data while the weights above them "
-                "moved to this venue. Enable the post-fit BatchNorm refresh so the "
-                "deployed model normalizes with constants measured on your clips — it "
-                "changes saved statistics only, never learned weights."
+                "BatchNorm is frozen, so the post-fit BatchNorm refresh will be skipped. "
+                "The trainable layers were fitted against the frozen statistics; "
+                "re-measuring them afterwards halved test AP on the stored fine-tunes."
             ),
-            "suggest": {"bn_recalibrate": True},
+            "suggest": {"bn_recalibrate": False},
         })
     elif mixup > 0 and not bn_recal:
         out.append({

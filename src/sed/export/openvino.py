@@ -17,9 +17,7 @@ from sed.audio.features import (
     feature_band_count,
     feature_channels,
     feature_frame_count_for_cfg,
-    window_sample_count,
 )
-from sed.audio.resample import resample_audio
 from sed.config import Config, ProjectLayout, validate_clink_cnn_v2_feature_contract
 from sed.train.lit_module import SedLitModule, load_classes
 
@@ -86,9 +84,9 @@ def _build_calibration_set(
     """Pull random composed clips to feed NNCF for INT8 calibration."""
     import csv
     import random
-    import soundfile as sf
 
-    from sed.data.augment import _ensure_length
+    from sed.data.augment import set_augment_features
+    from sed.data.training_window import load_training_window
 
     layout = ProjectLayout(project_id)
     dataset_dir = Path(dataset_dir) if dataset_dir is not None else layout.dataset_dir
@@ -104,18 +102,20 @@ def _build_calibration_set(
         csv_path.name, len(rows), n_available,
     )
 
-    target_n = window_sample_count(cfg.model.sample_rate, cfg.features.window_seconds)
+    set_augment_features(cfg)   # the onset locator analyses in the model geometry
     out: list[np.ndarray] = []
     skipped: list[str] = []
     for row in rows:
         try:
-            data, sr = sf.read(row["path"], dtype="float32", always_2d=True)
-            wave = data[:, 0]
-            if sr != cfg.model.sample_rate:
-                wave = resample_audio(wave, orig_sr=sr, target_sr=cfg.model.sample_rate)
-            # Same window fit the datamodule applies (centre-crop / zero-pad), so
-            # the activation ranges NNCF measures match what training produced.
-            wave = _ensure_length(wave, target_n)
+            # The exact training window (triggering channel, onset-aligned
+            # crop), so the activation ranges NNCF measures include the
+            # transient peaks the deployed model has to represent.
+            wave, _offset = load_training_window(
+                row["path"],
+                int(cfg.model.sample_rate),
+                float(cfg.features.window_seconds),
+                cfg.window_lead_in_s(),
+            )
             spec = mel(wave)
             if isinstance(spec, torch.Tensor):
                 spec = spec.numpy()

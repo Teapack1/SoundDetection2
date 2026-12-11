@@ -238,21 +238,22 @@ def _finetune_cfg(*, classes=("_negative", "clink_wine", "clink_tumbler"), **tra
     return cfg
 
 
-def test_frozen_batchnorm_without_recalibration_is_flagged():
-    """The exported model would normalize with the parent's constants under
-    weights that moved — a silent deployment defect, not a training one."""
-    cfg = _finetune_cfg(freeze_batchnorm=True, bn_recalibrate=False)
+def test_frozen_batchnorm_with_recalibration_says_it_will_be_skipped():
+    """Review F5: recalibrating frozen BN halved test AP on the stored
+    fine-tunes, so training skips it and the advice says so instead of
+    recommending it."""
+    cfg = _finetune_cfg(freeze_batchnorm=True, bn_recalibrate=True)
     finding = next(
         f for f in training_advice(cfg, {"rows": 800})
-        if f["code"] == "frozen_bn_without_recalibration"
+        if f["code"] == "bn_recalibration_skipped_with_frozen_bn"
     )
-    assert finding["severity"] == "warn"
-    assert finding["suggest"] == {"bn_recalibrate": True}
+    assert finding["severity"] == "info"
+    assert finding["suggest"] == {"bn_recalibrate": False}
 
-    cleared = _finetune_cfg(freeze_batchnorm=True, bn_recalibrate=True)
-    assert "frozen_bn_without_recalibration" not in _codes(
-        training_advice(cleared, {"rows": 800})
-    )
+    plain = _finetune_cfg(freeze_batchnorm=True, bn_recalibrate=False)
+    codes = _codes(training_advice(plain, {"rows": 800}))
+    assert "bn_recalibration_skipped_with_frozen_bn" not in codes
+    assert "frozen_bn_without_recalibration" not in codes
 
 
 def test_thin_transfer_set_is_told_to_freeze_batchnorm():

@@ -566,7 +566,7 @@ def test_auto_test_rules_are_validated_and_normalized():
 
 
 def test_fp_hour_calibration_is_config_not_a_session_request():
-    """The FP/h sweep used to live only in the browser request, so `sed train`
+    """The FP/1000 sweep used to live only in the browser request, so `sed train`
     could not run it and the checkbox reset on reload."""
     from sed.config import TrainingCfg
 

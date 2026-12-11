@@ -48,6 +48,7 @@ from sed.train.datamodule import SedDataModule
 from sed.train.lit_module import (
     VAL_FIXED_FP_KEY,
     VAL_FIXED_RECALL_KEY,
+    VAL_SELECTION_KEY,
     SedLitModule,
     _fmt_param_count,
     load_classes,
@@ -86,7 +87,7 @@ class BestValCheckpoint(Callback):
     def __init__(
         self,
         dirpath: Path,
-        monitor: str = VAL_FIXED_RECALL_KEY,
+        monitor: str = VAL_SELECTION_KEY,
         mode: str = "lexicographic",
         tiebreak: str = "val/loss",
         tiebreak_mode: str = "min",
@@ -140,20 +141,15 @@ class BestValCheckpoint(Callback):
         metrics = trainer.callback_metrics
         if self.selection_policy == SUPERVISED_SELECTION_POLICY_NAME:
             candidate: dict[str, float] = {}
-            for key in (
-                VAL_FIXED_RECALL_KEY,
-                VAL_FIXED_FP_KEY,
-                "val/ap_macro_targets",
-                "val/loss",
-            ):
+            for key in (VAL_SELECTION_KEY, "val/ap_macro_targets", "val/loss"):
                 value = _metric_as_float(metrics.get(key))
                 if value is None:
                     return
                 candidate[key] = value
             if not self._is_better_supervised(candidate):
                 return
-            score = candidate[VAL_FIXED_RECALL_KEY]
-            tiebreak = candidate[VAL_FIXED_FP_KEY]
+            score = candidate[VAL_SELECTION_KEY]
+            tiebreak = candidate["val/ap_macro_targets"]
             self.best_selection_metrics = candidate
         else:
             score = _metric_as_float(metrics.get(self.monitor))
@@ -283,6 +279,7 @@ class EpochConsoleLogger(Callback):
         val_f1 = _metric_as_float(metrics.get("val/f1_macro_targets"))
         val_recall_fixed = _metric_as_float(metrics.get(VAL_FIXED_RECALL_KEY))
         val_fp_fixed = _metric_as_float(metrics.get(VAL_FIXED_FP_KEY))
+        val_selection = _metric_as_float(metrics.get(VAL_SELECTION_KEY))
         lr = self._current_lr(metrics)
         if lr is None:
             lr = self._optimizer_lr(trainer)
@@ -294,6 +291,7 @@ class EpochConsoleLogger(Callback):
                 f"val_loss: {self._fmt(val_loss)}",
                 f"val_accuracy: {self._fmt(val_acc)}",
                 f"val_f1: {self._fmt(val_f1)}",
+                f"val_selection: {self._fmt(val_selection)}",
                 f"val_recall@0.9: {self._fmt(val_recall_fixed)}",
                 f"val_FP/1k@0.9: {self._fmt(val_fp_fixed, digits=1)}",
             ])
@@ -633,11 +631,11 @@ def _validate_fitted_feature_scaling(cfg: Config, train_csv: Path) -> None:
         problems.append("statistics clip count must be positive")
     inherits_parent_contract = str(cfg.model.initialization) == "parent"
     if expected_sha and not inherits_parent_contract:
-        training_seed = int(cfg.training.seed)
-        if int(provenance["split_seed"]) != training_seed:
+        split_seed = int(cfg.dataset.split_seed)
+        if int(provenance["split_seed"]) != split_seed:
             problems.append(
                 "statistics split seed "
-                f"{provenance['split_seed']} does not match training seed {training_seed}"
+                f"{provenance['split_seed']} does not match dataset.split_seed {split_seed}"
             )
         current_val_fraction = float(cfg.dataset.val_fraction)
         if abs(float(provenance["val_fraction"]) - current_val_fraction) > 1e-9:
@@ -875,14 +873,14 @@ def train_project(
     run_dataset = model_dir / "dataset"
     _copy_dataset_artifacts(layout.dataset_dir, run_dataset)
 
-    # Split train/val live, now, seeded by cfg.training.seed — setup() is
+    # Split train/val live, now, seeded by cfg.dataset.split_seed — setup() is
     # idempotent, so Lightning's own setup() call inside trainer.fit() below
     # reuses this same split rather than re-randomizing it mid-run.
     dm = SedDataModule(cfg=cfg, project_id=project_id)
     dm.setup()
     counts["val"] = len(dm.val_ds)
-    log.info("train/val split (seed=%d) — train=%d val=%d",
-             cfg.training.seed, len(dm.train_ds), counts["val"])
+    log.info("train/val split (split_seed=%d) — train=%d val=%d",
+             cfg.dataset.split_seed, len(dm.train_ds), counts["val"])
     if counts["val"] == 0:
         log.warning(
             "val split is empty. Training will run without held-out validation — "
@@ -933,10 +931,9 @@ def train_project(
         graceful_stop_cb = GracefulStopCallback(Path(stop_file_raw), has_val=has_val)
         callbacks.append(graceful_stop_cb)
     if has_val:
-        # BYOL logs only an SSL val/loss. Supervised checkpoint selection uses
-        # the production-style fixed-threshold lexicographic policy; AP remains
-        # the scalar early-stopping signal because Lightning's built-in callback
-        # accepts one monitored value.
+        # BYOL logs only an SSL val/loss. Supervised runs select the checkpoint
+        # AND stop early on the same operating-curve score, so the epoch that
+        # stops training is judged by the metric that picks the bundle.
         if cfg.training.pretraining_objective == "byol":
             early_stop_monitor, early_stop_mode = "val/loss", "min"
             checkpoint_cb = BestValCheckpoint(
@@ -945,7 +942,7 @@ def train_project(
                 selection_policy="scalar",
             )
         else:
-            early_stop_monitor, early_stop_mode = "val/ap_macro_targets", "max"
+            early_stop_monitor, early_stop_mode = VAL_SELECTION_KEY, "max"
             checkpoint_cb = BestValCheckpoint(
                 model_dir,
                 selection_policy=SUPERVISED_SELECTION_POLICY_NAME,
@@ -1111,27 +1108,61 @@ def train_project(
     # manifest/calibration/auto-test/export chain so every downstream step
     # consumes the recalibrated checkpoint. BYOL runs skip it (the linear
     # probe evaluates the raw representation).
+    #
+    # Review F5: recalibration is refused when BatchNorm was frozen (the
+    # trainable layers were fitted against the frozen statistics; re-measuring
+    # them halved test AP on the stored fine-tunes), it reads train rows only
+    # (never the held-out val rows), and the recalibrated checkpoint is kept
+    # only if the validation selection score does not drop.
     bn_recal_info = None
     if cfg.training.bn_recalibrate and cfg.training.pretraining_objective != "byol":
-        try:
-            from sed.train.bn_recalibrate import recalibrate_batchnorm
-
-            info = recalibrate_batchnorm(
-                cfg, project_id,
-                checkpoint_path=checkpoint_path,
-                dataset_dir=run_dataset,
+        if cfg.training.freeze_batchnorm:
+            log.warning(
+                "bn recalibration skipped: training.freeze_batchnorm is on, and the "
+                "trained layers depend on the frozen statistics"
             )
-            if info.get("checkpoint"):
-                checkpoint_path = Path(info["checkpoint"])
-                bn_recal_info = {
-                    "bn_layers": info["bn_layers"],
-                    "batches": info["batches"],
-                    "samples": info["samples"],
-                    "checkpoint": checkpoint_path.name,
-                }
-                log.info("bn recalibration → %s", checkpoint_path.name)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("bn recalibration failed (continuing with fit checkpoint): %s", exc)
+            bn_recal_info = {"applied": False, "skipped": "freeze_batchnorm"}
+        else:
+            try:
+                from sed.train.bn_recalibrate import (
+                    keep_recalibrated,
+                    recalibrate_batchnorm,
+                    validation_selection_score,
+                )
+
+                info = recalibrate_batchnorm(
+                    cfg, project_id,
+                    checkpoint_path=checkpoint_path,
+                    dataset_dir=run_dataset,
+                    rows=list(dm.train_ds.rows),
+                )
+                if info.get("checkpoint"):
+                    recal_path = Path(info["checkpoint"])
+                    bn_recal_info = {
+                        "bn_layers": info["bn_layers"],
+                        "batches": info["batches"],
+                        "samples": info["samples"],
+                        "checkpoint": recal_path.name,
+                        "applied": True,
+                    }
+                    if has_val and cfg.training.pretraining_objective != "byol":
+                        before = validation_selection_score(cfg, checkpoint_path, classes, dm)
+                        after = validation_selection_score(cfg, recal_path, classes, dm)
+                        bn_recal_info["val_selection_before"] = before
+                        bn_recal_info["val_selection_after"] = after
+                        if not keep_recalibrated(before, after):
+                            bn_recal_info["applied"] = False
+                            bn_recal_info["rejected"] = "validation selection score dropped"
+                            log.warning(
+                                "bn recalibration rejected: val selection %.4f -> %.4f; "
+                                "keeping the fit checkpoint", before, after,
+                            )
+                    if bn_recal_info["applied"]:
+                        checkpoint_path = recal_path
+                        log.info("bn recalibration → %s", checkpoint_path.name)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("bn recalibration failed (continuing with fit checkpoint): %s", exc)
+                bn_recal_info = {"applied": False, "error": f"{type(exc).__name__}: {exc}"}
 
     ssl_linear_probe = None
     if cfg.training.pretraining_objective == "byol":
@@ -1224,6 +1255,8 @@ def train_project(
             "selected_val_loss": selected_val_loss,
             "selected_val_accuracy": selected_val_accuracy,
             "selected_val_byol_score": selected_val_byol_score,
+            "selected_val_selection_score": best.get("val_selection_score"),
+            "selected_val_selection_score_fallback": best.get("val_selection_score_fallback"),
             "selected_val_recall_macro_targets_at_0_9": selected_val_recall_fixed,
             "selected_val_positive_triggers_per_1000_negatives_at_0_9": (
                 selected_val_fp_fixed

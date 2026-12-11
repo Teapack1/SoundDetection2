@@ -75,7 +75,7 @@ def _scan_cfg(sr=32000) -> Config:
     return cfg
 
 
-def test_scan_file_finds_clicks_and_reports_an_hourly_rate(tmp_path):
+def test_scan_file_finds_clicks_and_reports_a_per_minute_rate(tmp_path):
     wav = tmp_path / "clicks.wav"
     _click_track(wav, seconds=5.0, click_times=(1.5, 2.5, 3.5))
 
@@ -85,8 +85,8 @@ def test_scan_file_finds_clicks_and_reports_an_hourly_rate(tmp_path):
     assert result.merged_onset_count >= 3, "the three clicks must clear the gate"
     # Rate is derived from the real duration, so it is directly comparable
     # across recordings of different lengths.
-    assert result.onsets_per_hour == pytest.approx(
-        result.merged_onset_count / 5.0 * 3600.0
+    assert result.onsets_per_minute == pytest.approx(
+        result.merged_onset_count / 5.0 * 60.0
     )
     assert all(0.0 <= t <= 5.0 for t in result.merged_onsets_s)
 
@@ -97,7 +97,7 @@ def test_scan_file_cannot_fire_during_the_detector_warm_up(tmp_path):
 
     This is why the onset gate cannot be measured on the 1.0 s onset-triggered
     library clips: a whole clip fits inside the warm-up. Continuous audio is
-    required for an onsets/hour figure that means anything.
+    required for an onsets/minute figure that means anything.
     """
     wav = tmp_path / "early.wav"
     _click_track(wav, seconds=1.0, click_times=(0.5,))
@@ -107,7 +107,7 @@ def test_scan_file_cannot_fire_during_the_detector_warm_up(tmp_path):
 
 def test_scan_file_merges_across_channels_rather_than_counting_each_mic(tmp_path):
     """Three mics hearing the same clicks must not triple the scored count —
-    otherwise every FP/hour estimate is inflated by the mic count."""
+    otherwise every per-window false-alarm count is inflated by the mic count."""
     wav = tmp_path / "clicks3.wav"
     _click_track(wav, seconds=5.0, click_times=(1.5, 2.5, 3.5), channels=3)
 
@@ -143,8 +143,8 @@ def test_aggregate_pools_duration_and_onsets_across_files(tmp_path):
     assert agg["files"] == 2
     assert agg["duration_s"] == pytest.approx(10.0, abs=0.05)
     assert agg["merged_onsets"] == sum(r.merged_onset_count for r in results)
-    assert agg["onsets_per_hour"] == pytest.approx(
-        agg["merged_onsets"] / agg["duration_s"] * 3600.0
+    assert agg["onsets_per_minute"] == pytest.approx(
+        agg["merged_onsets"] / agg["duration_s"] * 60.0
     )
 
 
