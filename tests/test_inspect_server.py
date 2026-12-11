@@ -4765,6 +4765,9 @@ def test_train_validation_section_renders_class_counts_and_zero_reason(tmp_path)
     harness = f"""
 function assert(cond, msg) {{ if (!cond) throw new Error(msg); }}
 function trainEsc(s) {{ return String(s == null ? "" : s); }}
+// Page-wide helpers the renderer now also uses (HTML escaping, class colours).
+function escapeHtml(s) {{ return String(s == null ? "" : s); }}
+function classTintStyle(_name) {{ return ""; }}
 const elements = {{
   "val-class-counts": {{ innerHTML: "", textContent: "" }},
   "val-fraction-preview": {{ textContent: "" }},
@@ -8784,7 +8787,7 @@ def test_library_tab_unifies_presets_classes_and_source_rules():
     # A preset restores the class list too, so the UI names the classes in the
     # dropdown and pushes them into the live class controls on load.
     assert "no classes" in html_source
-    assert "applyTargetClasses(presetClasses)" in html_source
+    assert "applyTargetClasses(presetClasses," in html_source
 
     # Target classes are a first-class section next to the assign controls.
     for marker in ['class="library-section class-workbench"', "tcRenderChips", 'class="assign-bar"']:

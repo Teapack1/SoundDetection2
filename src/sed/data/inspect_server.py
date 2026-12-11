@@ -7587,20 +7587,22 @@ def make_handler(
 
         def _handle_selection_get(self) -> None:
             from sed.data.compose import (
+                ensure_class_visuals,
                 load_dataset_selection,
                 remove_auto_mined_negative_rules,
                 selection_manifest_path,
-                write_dataset_selection,
             )
+            # A GET never writes project files (review F13): opening the UI
+            # must not change dataset_selection.json. Everything below only
+            # shapes the response; the next save or compose persists it.
             selection = load_dataset_selection(layout)
             # Old automatic mined rules are hidden here and removed for good by
-            # the next compose; a GET does not rewrite the selection for them.
+            # the next compose.
             selection, _auto_removed = remove_auto_mined_negative_rules(
                 cfg, layout, selection, write=False
             )
-            auto_changed = False
-            from sed.data.compose import ensure_class_visuals
-            class_visuals, visuals_changed = ensure_class_visuals(
+            # Colours are derived in class order until a save stores them.
+            class_visuals, _visuals_changed = ensure_class_visuals(
                 selection, list(cfg.model.classes) if cfg else []
             )
             settings = selection.get("augmentation_settings")
@@ -7608,8 +7610,6 @@ def make_handler(
                 settings = augmentation_settings_snapshot(cfg)
                 selection = dict(selection)
                 selection["augmentation_settings"] = settings
-            if auto_changed or visuals_changed:
-                write_dataset_selection(layout, selection)
             # Recompute display counts from disk so deletes/imports show through.
             try:
                 _refresh_selection_counts(selection, cfg=cfg, project_id=layout.id)
