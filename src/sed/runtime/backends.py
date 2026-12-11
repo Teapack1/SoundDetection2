@@ -88,6 +88,24 @@ def load_openvino_model(core, model_path: Path, cfg: Config, *, batch_size: int 
     return model
 
 
+def openvino_cpu_config(cfg: Config | None = None, **extra: str) -> dict[str, str]:
+    """CPU plugin settings every OpenVINO compile in sed should use.
+
+    Pins the inference precision (``[inference] openvino_precision``, default
+    f32): left alone, the plugin runs FP32/FP16 models in bfloat16 on CPUs that
+    support it, which changes the scores between machines and between the
+    trained model and the deployed one.
+    """
+    precision = "f32"
+    if cfg is not None:
+        precision = str(getattr(cfg.inference, "openvino_precision", "f32") or "f32")
+    out: dict[str, str] = {}
+    if precision != "auto":
+        out["INFERENCE_PRECISION_HINT"] = precision
+    out.update(extra)
+    return out
+
+
 def compile_openvino_model(
     core,  # noqa: ANN001
     model_path: Path,
@@ -99,7 +117,9 @@ def compile_openvino_model(
     """Read, validate, reshape, and compile the deployed OpenVINO model."""
     model = load_openvino_model(core, model_path, cfg, batch_size=batch_size)
     try:
-        compiled = core.compile_model(model, "CPU", config=config or {})
+        compiled = core.compile_model(
+            model, "CPU", config={**openvino_cpu_config(cfg), **(config or {})},
+        )
     except Exception as exc:  # noqa: BLE001
         shape = openvino_input_shape(cfg, batch_size=batch_size)
         raise RuntimeError(

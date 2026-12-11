@@ -1656,6 +1656,11 @@ class InferenceCfg(BaseModel):
     negative_max: float = 0.5
     inference_threads: int = 2
     min_dbfs: float | None = None
+    # OpenVINO CPU inference precision. The CPU plugin silently runs an FP32 or
+    # FP16 model in bfloat16 on CPUs that support it, so the deployed model
+    # scores differently from the trained one, by machine. "f32" pins full
+    # precision; "auto" leaves the plugin's own choice.
+    openvino_precision: Literal["f32", "bf16", "f16", "auto"] = "f32"
 
     @field_validator("min_dbfs", mode="before")
     @classmethod
@@ -2715,6 +2720,7 @@ _RUNTIME_INFERENCE_KEYS = {
 # framing is part of the frozen model contract.
 _EDGE_TUNABLE_INFERENCE_KEYS = (
     "min_dbfs",
+    "openvino_precision",
     "default_threshold",
     "consecutive_frames",
     "negative_max",
