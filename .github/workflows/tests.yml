@@ -1,0 +1,53 @@
+# Runs the whole test suite in one process on every push to main and every
+# pull request. Installs exactly what uv.lock pins (train + dev extras), the
+# same set a training workstation gets from SETUP.md.
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # EfficientAT backbones load from this submodule.
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install audio system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libportaudio2 libsndfile1
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.12"
+          # The locked torch pulls ~3 GB of CUDA wheels; caching them would
+          # fill the repository's Actions cache for little gain.
+          enable-cache: false
+
+      - name: Install locked dependencies
+        run: uv sync --frozen --extra train --extra dev
+
+      - name: Pyflakes (undefined names, unused imports)
+        run: uv run --frozen --no-sync ruff check --select F src tests
+
+      - name: Tests
+        # faulthandler dumps every thread's stack if one test hangs, so a
+        # deadlock shows where it is instead of only hitting the job timeout.
+        run: >-
+          uv run --frozen --no-sync python -m pytest -q -p no:cacheprovider
+          -o faulthandler_timeout=600 -rs tests
