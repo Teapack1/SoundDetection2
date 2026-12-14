@@ -876,6 +876,7 @@ def test_effective_snr_gate_rejects_overlay_dominated_candidates(tmp_path, monke
         cfg.augmentation.pitch_shift_enabled = False
         cfg.augmentation.scale_noise_to_snr = False
         cfg.augmentation.mask_filter_enabled = True
+        cfg.augmentation.mask_mode = "legacy"
         cfg.augmentation.mask_candidate_attempts = 2
         cfg.augmentation.mask_min_mean_db = None
         cfg.augmentation.mask_min_p25_db = None
@@ -1479,6 +1480,7 @@ def test_mask_aware_overlay_retries_until_candidate_is_not_buried(tmp_path, monk
     cfg.augmentation.snr_db_range = (0.0, 0.0)
     cfg.augmentation.generate_negative_overlay = False
     cfg.augmentation.mask_filter_enabled = True
+    cfg.augmentation.mask_mode = "legacy"
     cfg.augmentation.mask_candidate_attempts = 2
     cfg.dataset.project = {"_negative": [{"label": "room"}]}
 
