@@ -118,6 +118,8 @@ def test_audit_augmented_report_shape_and_seen_flag(tmp_path, monkeypatch):
     assert summary["by_mask_bin"]["5–10"]["recognized"] == 2
     assert summary["by_mask_bin"]["0–5"]["recognized"] == 0
     assert summary["by_effective_snr_bin"]["-10–0"]["total"] == 1
+    # Clips written before the all-band margin existed land in "n/a".
+    assert summary["by_band_margin_bin"]["n/a"]["total"] == 3
 
     out_path = layout.dataset_inspect_dir / "augment_audit.json"
     assert out_path.exists()

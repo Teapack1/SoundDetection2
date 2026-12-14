@@ -840,14 +840,20 @@ _AUG_INT_FIELDS = {
 }
 _AUG_FLOAT_FIELDS = {
     "samples_per_source",
+    "mask_band_coverage",
+    "mask_active_range_db",
+}
+_AUG_CHOICE_FIELDS = {
+    "mask_mode": {"matched", "legacy"},
 }
 _AUG_OPTIONAL_FLOAT_FIELDS = {
     "mask_min_mean_db",
     "mask_min_p25_db",
     "mask_min_band_db",
     "mask_min_effective_snr_db",
+    "mask_max_boost_db",
 }
-_AUG_RANGE_FIELDS = {"semitones_range", "snr_db_range"}
+_AUG_RANGE_FIELDS = {"semitones_range", "snr_db_range", "mask_margin_db_range"}
 
 
 def _bool_value(value: object) -> bool:
@@ -899,6 +905,10 @@ def _normalise_augmentation_settings(raw: object, cfg: Config | None = None) -> 
                 settings[key] = float(raw[key])
             except Exception:  # noqa: BLE001
                 pass
+    for key, choices in _AUG_CHOICE_FIELDS.items():
+        value = str(raw.get(key) or "").strip().lower()
+        if value in choices:
+            settings[key] = value
     for key in _AUG_OPTIONAL_FLOAT_FIELDS:
         if key in raw:
             settings[key] = _optional_float(raw[key])
