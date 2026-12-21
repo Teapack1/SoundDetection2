@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import shutil
 import uuid as _uuid
 from dataclasses import asdict, dataclass, field
@@ -116,6 +117,16 @@ def coerce_channel_list(value: Any) -> list[int]:
         out.append(channel)
         seen.add(channel)
     return out
+
+
+def _onset_offset(value: Any, sidecar: Path) -> float | None:
+    """A sidecar's ``onset_offset_s``; a present but unreadable value is an error."""
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid onset_offset_s {value!r} in {sidecar}") from exc
 
 
 def _coerce_float_map(value: Any) -> dict[str, float]:
@@ -317,6 +328,10 @@ class LibraryClip:
     # Strong-label support for optional frame-level SED. Empty means this clip
     # remains a normal weak/clip-labelled training example.
     event_intervals: list[dict[str, Any]] = field(default_factory=list)
+    # Seconds from the clip start to the transient the recorder triggered on.
+    # Training crops longer clips around it (sed.data.training_window), so it
+    # has to survive every sidecar rewrite, channel splits included.
+    onset_offset_s: float | None = None
     schema_version: int = SCHEMA_VERSION
 
     def absolute_path(self, base: Path | None = None) -> Path:
@@ -450,6 +465,7 @@ class LibraryClip:
             event_intervals=normalize_event_intervals(
                 meta.get("event_intervals"), duration_s=float(meta.get("duration_s") or duration_s)
             ),
+            onset_offset_s=_onset_offset(meta.get("onset_offset_s"), sidecar),
             schema_version=int(meta.get("schema_version") or SCHEMA_VERSION),
         )
 
@@ -485,6 +501,53 @@ def _density_from_tags(tags: Any) -> str | None:
         if isinstance(tag, str) and tag.startswith("density:"):
             return tag.split(":", 1)[1]
     return None
+
+
+@dataclass(frozen=True)
+class WavSlicePlan:
+    sample_rate: int
+    channels: int
+    subtype: str
+    window_frames: int
+    starts: range
+
+
+def plan_wav_slices(
+    source_path: Path,
+    *,
+    seconds: float,
+    hop_seconds: float | None = None,
+    start_seconds: float = 0.0,
+    end_seconds: float | None = None,
+    channel: int | None = None,
+) -> WavSlicePlan:
+    """Validate a slice request and count complete windows from the file header."""
+    hop = seconds if hop_seconds is None else hop_seconds
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("slice seconds must be finite and positive")
+    if not math.isfinite(hop) or hop <= 0:
+        raise ValueError("slice hop must be finite and positive")
+    if not math.isfinite(start_seconds) or start_seconds < 0:
+        raise ValueError("slice start must be finite and non-negative")
+    if end_seconds is not None and (
+        not math.isfinite(end_seconds) or end_seconds <= start_seconds
+    ):
+        raise ValueError("slice end must be finite and greater than start")
+
+    info = sf.info(str(source_path))
+    if channel is not None and not 0 <= channel < info.channels:
+        raise ValueError(f"channel {channel} is unavailable in this {info.channels}-channel file")
+    sr = info.samplerate
+    win_n = round(seconds * sr)
+    hop_n = round(hop * sr)
+    if win_n < 1 or hop_n < 1:
+        raise ValueError("slice window and hop must each span at least one sample")
+    start = round(start_seconds * sr)
+    end = info.frames if end_seconds is None else round(end_seconds * sr)
+    if start >= info.frames or end > info.frames:
+        raise ValueError(f"slice range exceeds the recording duration ({info.duration:.3f} s)")
+    starts = range(start, end - win_n + 1, hop_n)
+    return WavSlicePlan(sr, info.channels, info.subtype, win_n, starts)
 
 
 class Library:
@@ -691,59 +754,91 @@ class Library:
         review_status: str = "accepted",
         notes: str = "",
         tags: list[str] | None = None,
+        start_seconds: float = 0.0,
+        end_seconds: float | None = None,
+        channel: int | None = None,
+        session_id: str | None = None,
         **_legacy_membership: object,
     ) -> list[LibraryClip]:
-        """Cut a long recording into consecutive window-length library clips.
+        """Read one full window at a time and index it with its source session."""
+        source_path = Path(source_path).resolve()
+        plan = plan_wav_slices(
+            source_path,
+            seconds=seconds,
+            hop_seconds=hop_seconds,
+            start_seconds=start_seconds,
+            end_seconds=end_seconds,
+            channel=channel,
+        )
+        if not plan.starts:
+            return []
 
-        Continuous ambience/background beds are the preferred negative
-        material: every slice is a full model window, so training never has
-        to zero-pad them the way it pads short imported clips. The trailing
-        partial window is dropped and the source file is left untouched (keep
-        it around — threshold calibration consumes long files directly).
-        """
-        source_path = Path(source_path)
-        if seconds <= 0:
-            raise ValueError("slice seconds must be positive")
-        hop = float(hop_seconds) if hop_seconds else float(seconds)
-        if hop <= 0:
-            raise ValueError("slice hop_seconds must be positive")
-        data, sr = sf.read(str(source_path), dtype="float32", always_2d=True)
-        win_n = int(round(seconds * sr))
-        hop_n = int(round(hop * sr))
-        if win_n <= 0 or hop_n <= 0:
-            raise ValueError("slice window is empty at this sample rate")
-
-        safe = safe_label(label)
+        sr = plan.sample_rate
+        win_n = plan.window_frames
         out_dir = self.raw_dir(label)
-        session_id = f"slice-{source_path.stem}-{_uuid.uuid4().hex[:8]}"
+        source_id = _uuid.uuid5(_uuid.NAMESPACE_URL, source_path.as_uri())
+        session_id = (session_id or "").strip() or f"slice-{source_path.stem}-{source_id.hex[:8]}"
+        source_stat = source_path.stat()
         clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()]
+        indexed = {clip.uuid: clip for clip in self.all_clips() if clip.origin == "sliced"}
         clips: list[LibraryClip] = []
         stamp = utc_stamp()
-        for idx, start in enumerate(range(0, len(data) - win_n + 1, hop_n), start=1):
-            clip_uuid = _uuid.uuid4().hex
-            target = unique_path(
-                out_dir / f"{stamp}_{safe}_{idx:04d}_{clip_uuid[:8]}.wav"
-            )
-            sf.write(str(target), data[start : start + win_n], sr, subtype="PCM_16")
-            clip = LibraryClip.from_sidecar(target, self.root)
-            clip.uuid = clip_uuid
-            clip.category = RAW_CATEGORY
-            clip.label = label
-            clip.project_id = project_id
-            clip.density = density
-            clip.review_status = review_status
-            clip.recording_counter = idx
-            clip.recorded_at = stamp
-            clip.session_id = session_id
-            clip.origin = "sliced"
-            clip.source_path = str(source_path.resolve())
-            clip.tags = list(clean_tags)
-            offset_note = (
-                f"slice {start / sr:.2f}-{(start + win_n) / sr:.2f}s of {source_path.name}"
-            )
-            clip.notes = f"{notes} | {offset_note}" if notes else offset_note
-            self.write_sidecar(target, clip)
-            clips.append(self.append_clip(clip))
+        with sf.SoundFile(str(source_path)) as source:
+            for idx, start in enumerate(plan.starts, start=1):
+                identity = json.dumps([
+                    source_stat.st_size,
+                    source_stat.st_mtime_ns,
+                    start,
+                    win_n,
+                    channel,
+                    label,
+                    project_id,
+                    session_id,
+                ])
+                clip_uuid = _uuid.uuid5(source_id, identity).hex
+                if clip_uuid in indexed:
+                    clips.append(indexed[clip_uuid])
+                    continue
+                # Opaque names avoid the filename heuristics used to subdivide sessions.
+                name = "-".join(clip_uuid[i : i + 8] for i in range(0, len(clip_uuid), 8))
+                target = out_dir / f"slice-{name}.wav"
+                if target.exists() and target.with_suffix(_SIDECAR_SUFFIX).exists():
+                    clips.append(self.append_sidecar(target))
+                    continue
+                source.seek(start)
+                wave = source.read(win_n, dtype="float32", always_2d=True)
+                if len(wave) != win_n:
+                    raise ValueError(f"{source_path} ended before frame {start + win_n}")
+                if channel is not None:
+                    wave = wave[:, channel]
+                sf.write(str(target), wave, sr, subtype="PCM_16")
+                clip = LibraryClip.from_sidecar(target, self.root)
+                clip.uuid = clip_uuid
+                clip.label = label
+                clip.origin_class = label
+                clip.project_id = project_id
+                clip.density = density
+                clip.review_status = review_status
+                clip.recording_counter = idx
+                clip.recorded_at = stamp
+                clip.session_id = session_id
+                clip.source_split_group = session_id
+                clip.origin = "sliced"
+                clip.source_path = str(source_path)
+                clip.original_source = clip.source_path
+                clip.tags = list(clean_tags)
+                if channel is not None:
+                    clip.channel_index = channel
+                    clip.channel_count = plan.channels
+                    clip.recorded_channels = [channel]
+                    clip.microphone = channel
+                offset_note = (
+                    f"slice {start / sr:.6f}-{(start + win_n) / sr:.6f}s of {source_path.name}"
+                    f" (frames {start}:{start + win_n})"
+                )
+                clip.notes = f"{notes} | {offset_note}" if notes else offset_note
+                self.write_sidecar(target, clip)
+                clips.append(self.append_clip(clip))
         return clips
 
     def add_clip(
@@ -902,6 +997,11 @@ class Library:
                 clip.microphone_type = str(parent_mic)
             clip.recorded_at = str(meta.get("recorded_at") or clip.recorded_at)
             clip.tags = list(meta.get("tags") or [])
+            # Every channel shares the parent's timeline, so the recorder's
+            # onset is exact for each split. Without it the training crop
+            # falls back to re-detecting the onset on that one channel, which
+            # on a distant mic can land on room noise instead of the target.
+            clip.onset_offset_s = _onset_offset(meta.get("onset_offset_s"), sidecar)
             self.write_sidecar(dst, clip)
             self.append_clip(clip)
             created.append(dst)

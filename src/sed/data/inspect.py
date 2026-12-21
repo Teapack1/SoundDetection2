@@ -8451,6 +8451,8 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
             <section class="train-control-group" aria-labelledby="train-data-sampling-heading">
               <h5 id="train-data-sampling-heading">Data &amp; sampling <span>training examples seen by the model</span></h5>
               <div class="library-filters">
+                <label id="train-crop_jitter_ms-field" data-tip="Randomly move the training window earlier or later by up to this many milliseconds. Only longer recordings with enough context can move. Try 20–40 ms to test sensitivity to onset timing. Zero keeps the usual crop. Validation, test and live timing stay fixed.">crop jitter (±ms)
+                  <input id="train-crop_jitter_ms" type="number" step="1" min="0"></label>
                 <label class="check" data-tip="SpecAugment randomly blanks frequency rows and time frames of each training feature so the model cannot rely on one narrow band or instant. It is effective only when enabled and at least one mask width is non-zero; works with supervised and BYOL objectives.">
                   <input id="train-specaugment_enabled" type="checkbox"> SpecAugment</label>
                 <label id="train-specaugment_freq_mask-field" data-tip="Maximum feature rows blanked per frequency mask (mel bands or linear bins). Larger is stronger; too large can erase the resonances that identify the sound.">freq mask
@@ -19976,7 +19978,7 @@ if (isInteractive) {
 }
 
 // === Train lab =============================================================
-const TRAIN_INT_FIELDS = ["epochs","batch_size","accumulate_grad_batches","warmup_epochs","patience","seed","num_workers","specaugment_freq_mask","specaugment_time_mask","fine_tune_warmup_epochs"];
+const TRAIN_INT_FIELDS = ["epochs","batch_size","accumulate_grad_batches","warmup_epochs","patience","seed","num_workers","crop_jitter_ms","specaugment_freq_mask","specaugment_time_mask","fine_tune_warmup_epochs"];
 const TRAIN_FLOAT_FIELDS = ["lr_backbone","lr_head","weight_decay","head_dropout","focal_gamma_pos","focal_gamma_neg","lr_layer_decay","ssl_ema_decay","mixup_alpha","calibrate_per_1000","auto_test_threshold","int8_max_regression"];
 const TRAIN_SCI_FIELDS = ["lr_backbone","lr_head","weight_decay","lr_layer_decay","ssl_ema_decay","mixup_alpha"];
 const TRAIN_SELECT_FIELDS = ["precision","loss","fine_tune_policy","pretraining_objective","class_balance","calibrate_negsrc","transfer_head_init"];
@@ -20296,7 +20298,7 @@ function initTrainLab() {
     });
     wire("head_dropout_auto", "change", () => updateTrainHeadDropoutMode(true));
     // Keep the regularization summary live for every knob that feeds it.
-    ["specaugment_enabled", "mixup_alpha", "weight_decay", "class_balance",
+    ["crop_jitter_ms", "specaugment_enabled", "mixup_alpha", "weight_decay", "class_balance",
      "specaugment_freq_mask", "specaugment_time_mask", "freeze_batchnorm",
      "lr_layer_decay", "head_dropout"].forEach(f => {
         const el = trainEl(f);
@@ -21454,7 +21456,10 @@ function trainReadModelOverrides() {
 
 function trainReadOverrides() {
     const o = { model: trainReadModelOverrides(), training: {} };
-    TRAIN_INT_FIELDS.forEach(f => { const el = trainEl(f); if (el && el.value !== "") o.training[f] = parseInt(el.value, 10); });
+    TRAIN_INT_FIELDS.forEach(f => {
+        const el = trainEl(f);
+        if (el && el.value !== "") o.training[f] = f === "crop_jitter_ms" ? Number(el.value) : parseInt(el.value, 10);
+    });
     TRAIN_FLOAT_FIELDS.forEach(f => { const el = trainEl(f); if (el && el.value !== "") o.training[f] = parseFloat(el.value); });
     TRAIN_SELECT_FIELDS.forEach(f => { const el = trainEl(f); if (el) o.training[f] = el.value; });
     TRAIN_CHECK_FIELDS.forEach(f => { const el = trainEl(f); if (el) o.training[f] = el.checked; });
@@ -21502,6 +21507,8 @@ function trainRegularizationState() {
     const headDropoutValue = num("head_dropout");
     const headDropout = !c.byol && headDropoutValue > 0;
     const active = [], missing = [];
+    const jitter = num("crop_jitter_ms");
+    if (jitter > 0) active.push("crop jitter up to ±" + jitter + " ms on longer recordings");
     if (spec) active.push("SpecAugment " + freqMask + "/" + timeMask);
     else missing.push(specEnabled ? "SpecAugment masks are both zero" : "SpecAugment is off");
     if (mixup) active.push("mixup " + mixupAlpha);
@@ -21521,9 +21528,9 @@ function trainRegularizationState() {
     if (layerProtection) active.push("layer LR decay " + layerDecay);
     const level = (spec || mixup || decay >= 0.01)
         ? "active"
-        : ((decay >= 0.001 || balanceActive || freezeBn || layerProtection || headDropout)
+        : ((decay >= 0.001 || balanceActive || freezeBn || layerProtection || headDropout || jitter > 0)
             ? "light" : "minimal");
-    const summaryShort = "SpecAug " + (spec ? "on" : "off")
+    const summaryShort = (jitter > 0 ? "crop ±" + jitter + " ms / " : "") + "SpecAug " + (spec ? "on" : "off")
         + " / mixup " + (mixup ? mixupAlpha : "off")
         + " / AdamW " + (decay > 0 ? decay : "off")
         + " / classifier drop " + (headDropout ? headDropoutValue : "off");
@@ -24462,6 +24469,7 @@ const RUN_PARAM_SPEC = [
         { label: "fine-tune warmup", optional: true, tip: "Head-only epochs before the policy unfreezes encoder stages, and what it unfreezes to.",
           get: r => { const p = r.stats.fine_tune_plan; return (p && p.target_depth && p.target_depth !== p.initial_depth) ? p.warmup_epochs + " epoch(s) head-only → " + p.target_depth : null; } },
         { label: "freeze batchnorm", optional: true, tip: "Keep BatchNorm running stats frozen while fine-tuning.", get: r => runCfgVal(r.config, "training.freeze_batchnorm") },
+        { label: "crop jitter (±ms)", optional: true, tip: "Maximum random crop shift during training on longer recordings.", get: r => runCfgVal(r.config, "training.crop_jitter_ms") },
         { label: "SpecAugment", optional: true, tip: "Train-time time/frequency masking on the spectrogram (independent of offline augmentation).",
           get: r => runCfgVal(r.config, "training.specaugment_enabled"),
           fmt: (v, r) => v ? "true (F=" + runCfgVal(r.config, "training.specaugment_freq_mask") + ", T=" + runCfgVal(r.config, "training.specaugment_time_mask") + ")" : "false" },

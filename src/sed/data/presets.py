@@ -108,6 +108,20 @@ _BUILTIN_PRESETS: list[dict[str, Any]] = [
         "fmin": 150, "fmax": 22000, "window_seconds": 0.4, "backbone": "kws-bcresnet",
         "pretrained": False,
     },
+    *[
+        {
+            **{key.removeprefix("features."): value
+               for key, value in config_mod.GLASS_CNN_V3_FEATURE_CONTRACT.items()
+               if key.startswith("features.")},
+            "sample_rate": config_mod.GLASS_CNN_V3_FEATURE_CONTRACT["model.sample_rate"],
+            "name": f"glass-v3-linear-{ms}ms",
+            "label": f"GlassCNN-v3 linear 16 kHz ({ms} ms)",
+            "description": "Research candidate for glass identity. 44.1 kHz, 100 Hz–16 kHz, "
+                           "40 ms Hann, 2048 FFT, 220-sample hop. Use real context for long crops.",
+            "window_seconds": ms / 1000, "backbone": "glass-cnn-v3", "pretrained": False,
+        }
+        for ms in (400, 600, 800)
+    ],
     {
         "name": "clink-v2-native",
         "label": "ClinkCNN-v2 native (44.1 kHz glass)",

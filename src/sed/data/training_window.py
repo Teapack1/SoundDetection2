@@ -1,7 +1,7 @@
 """The one definition of the model window a clip contributes to training.
 
-Training, dataset-fitted feature scaling and INT8 export calibration must all
-see the same audio, so they load clips through :func:`load_training_window`:
+Training, dataset-fitted feature scaling and INT8 export calibration share
+the same baseline framing through :func:`load_training_window`:
 
 1. **channel** — mono clips as stored; a multichannel recording contributes the
    microphone that triggered it (the loudest triggered one), never blindly
@@ -12,7 +12,8 @@ see the same audio, so they load clips through :func:`load_training_window`:
    ``Config.window_lead_in_s()`` into it, the geometry the onset-gated runtime
    scores. The onset is, best first: a human-confirmed event interval, the
    sidecar's ``onset_offset_s`` (recorder-exact; inherited by augmented
-   variants), then the spectral-flux locator.
+   variants), then the spectral-flux locator. Training alone may request
+   jitter within the available recording.
 
 Torch-free: the stats fit runs on page-load paths.
 """
@@ -20,6 +21,7 @@ Torch-free: the stats fit runs on page-load paths.
 from __future__ import annotations
 
 import json
+import random
 from pathlib import Path
 from typing import Any
 
@@ -110,11 +112,13 @@ def load_training_window(
     *,
     meta: dict[str, Any] | None = None,
     onset_cache: dict[str, Any] | None = None,
+    crop_jitter_ms: int = 0,
 ) -> tuple[np.ndarray, float]:
     """``(window, crop_offset_s)`` for one clip — see the module docstring.
 
     ``crop_offset_s`` maps original-clip times (event intervals) into the
-    window. ``onset_cache`` memoises the flux locator per path.
+    window. ``onset_cache`` memoises the flux locator per path, never a
+    randomized crop. Lightning seeds Python's random module per worker.
     """
     from sed.audio.features import window_sample_count
     from sed.data.augment import _ensure_length
@@ -127,9 +131,27 @@ def load_training_window(
     excess = len(wave) - target_n
     if excess > 0:
         onset = _onset_sample(str(path), wave, sample_rate, meta, onset_cache)
-        start = excess // 2 if onset is None else int(
-            min(max(onset - int(round(float(lead_in_s) * sample_rate)), 0), excess)
-        )
+        nominal = excess // 2 if onset is None else onset - round(lead_in_s * sample_rate)
+        start = min(max(nominal, 0), excess)
+        if crop_jitter_ms > 0 and onset is not None:
+            radius = round(crop_jitter_ms * sample_rate / 1000)
+            # Intersect valid source positions before sampling. Clamping a
+            # random draw instead would concentrate samples at the boundaries.
+            lo = max(0, nominal - radius)
+            hi = min(excess, nominal + radius, onset)
+            intervals = confirmed_intervals(meta)
+            if intervals:
+                # The earliest confirmed onset is the anchor. Keep the end of
+                # the last event too, including a possible second impact.
+                end = max(round(float(i["offset_s"]) * sample_rate) for i in intervals)
+                lo = max(lo, end - target_n)
+            else:
+                # Without an annotated end, reserve at least half the window
+                # for the attack and decay even for a large requested jitter.
+                lo = max(lo, onset - target_n // 2)
+            # If no safe draw exists, preserve the unjittered crop.
+            if lo <= hi:
+                start = random.randint(lo, hi)
         wave = wave[start:start + target_n]
     return _ensure_length(wave, target_n), start / float(sample_rate)
 

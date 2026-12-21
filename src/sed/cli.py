@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import List, Optional
+from typing import Annotated, List, Optional
 
 import typer
 from rich.console import Console
@@ -1145,47 +1145,89 @@ def library_import(
 
 @library_app.command("slice")
 def library_slice(
-    src: Path = typer.Argument(..., exists=True, help="Long WAV file, or a directory of WAVs."),
+    src: Annotated[Path, typer.Argument(exists=True, help="Long WAV file or directory of WAVs.")],
     label: str = typer.Option(..., "--class", help="Library sound label."),
-    seconds: float = typer.Option(1.0, "--seconds", "-s", help="Slice length; match features.window_seconds."),
-    hop: Optional[float] = typer.Option(None, "--hop", help="Step between slice starts. Default: --seconds (no overlap)."),
-    project: Optional[str] = typer.Option(None, "--project", "-p", help="Optional project association."),
+    seconds: float = typer.Option(
+        1.0, "--seconds", "-s", help="Slice length to match the training window.",
+    ),
+    hop: float | None = typer.Option(
+        None, "--hop", help="Step between starts. Defaults to the slice length.",
+    ),
+    channel: int | None = typer.Option(
+        None, "--channel", help="Zero-based WAV channel to keep as mono. Defaults to all channels.",
+    ),
+    session: str | None = typer.Option(
+        None, "--session", help="Shared recording group for all files from the same visit.",
+    ),
+    start: float = typer.Option(0.0, "--start", help="Start of the usable range, in seconds."),
+    end: float | None = typer.Option(None, "--end", help="End of the usable range, in seconds."),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Show file formats and counts without writing.",
+    ),
+    project: str | None = typer.Option(
+        None, "--project", "-p", help="Optional project association.",
+    ),
     density: str = typer.Option("normal", "--density", help="empty | quiet | normal | busy | peak"),
     tags: str = typer.Option(
         "", "--tags", "-tg",
         help='Comma-separated tags saved in each sidecar, e.g. "ambience,bar-night".',
     ),
 ) -> None:
-    """Slice long recordings (e.g. continuous ambience beds) into window-length clips.
-
-    Every slice is a full model window, so training never zero-pads them. Keep
-    the source file as well — threshold calibration consumes long files directly.
-    """
+    """Make training clips from reviewed stretches of a continuous recording."""
     _setup_logging()
-    from sed.data.library import Library
+    import soundfile as sf
+
+    from sed.data.library import Library, plan_wav_slices
     if density not in _DENSITIES:
         raise typer.BadParameter(
             f"--density must be one of: {', '.join(_DENSITIES)}"
         )
     parsed_tags = _parse_tags(tags)
-    sources = sorted(src.rglob("*.wav")) if src.is_dir() else [src]
+    sources = [src]
+    if src.is_dir():
+        sources = sorted(p for p in src.rglob("*") if p.suffix.lower() == ".wav" and p.is_file())
     if not sources:
         raise typer.BadParameter(f"No WAV files found under {src}")
+    options = dict(
+        seconds=seconds,
+        hop_seconds=hop,
+        channel=channel,
+        start_seconds=start,
+        end_seconds=end,
+    )
+    plans = []
+    for wav in sources:
+        try:
+            plan = plan_wav_slices(wav, **options)
+        except (ValueError, OSError, sf.SoundFileError) as exc:
+            raise typer.BadParameter(f"{wav}: {exc}") from exc
+        plans.append(plan)
+        console.print(
+            f"  {escape(wav.name)}: {plan.sample_rate} Hz, {plan.subtype}, "
+            f"{plan.channels} channel(s), [cyan]{len(plan.starts)}[/cyan] full slice(s)"
+        )
+
+    planned = sum(len(plan.starts) for plan in plans)
+    if dry_run or planned == 0:
+        console.print(f"{planned} slice(s) planned")
+        return
+
     lib = Library()
     total = 0
-    for wav in sources:
+    for wav, plan in zip(sources, plans, strict=True):
+        if not plan.starts:
+            continue
         clips = lib.slice_file(
             wav,
             label=label,
-            seconds=seconds,
-            hop_seconds=hop,
             project_id=project or "_library",
             density=density,
             tags=parsed_tags,
+            session_id=session,
+            **options,
         )
         total += len(clips)
-        console.print(f"  {wav.name}: [cyan]{len(clips)}[/cyan] slice(s)")
-    console.print(f"[green]sliced {total} clip(s) -> {lib.raw_dir(label)}[/green]")
+    console.print(f"[green]{total} slice(s) available in {lib.raw_dir(label)}[/green]")
 
 
 @library_app.command("rebuild-manifest")

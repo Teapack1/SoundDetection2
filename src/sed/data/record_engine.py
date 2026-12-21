@@ -83,6 +83,13 @@ MODES = ("onset", "continuous", "manual")
 RING_CLIP_MULTIPLE = 4.0
 RING_MIN_SECONDS = 8.0
 
+# Host input buffer for recording. The recorder's Python threads (clip writer,
+# previews, HTTP polling) can hold the GIL for longer than PortAudio's default
+# ~43 ms buffer; at 250 ms the stream rode out that load with no overflow on
+# the UMC404HD, where the default dropped buffers. Detection latency does not
+# matter here: clips are sliced from the ring after they mature.
+RECORD_INPUT_LATENCY_S = 0.25
+
 # Keys the operator may retune mid-session. Everything else in [onset] is
 # either derived (postroll_ms) or fixed by the detector's construction.
 LIVE_ONSET_KEYS = (
@@ -619,6 +626,7 @@ class RecordEngine:
             blocksize=int(self.cfg.audio.blocksize),
             ring_seconds=self._ring_seconds(d),
             on_block=self._on_block,
+            latency=RECORD_INPUT_LATENCY_S,
         )
         self._capture.start()
 

@@ -351,3 +351,47 @@ def test_clip_meta_and_library_clip_preserve_location(tmp_path):
     assert clip.location == "rnd-office-table1"
 
 
+
+
+def test_split_clip_keeps_recorder_onset_for_training_crop(tmp_path, monkeypatch):
+    """Each split must crop the 0.4 s window where its parent would.
+
+    Without the recorder's onset a split falls back to re-detecting the
+    transient on that one channel, which on a quiet distant mic can pick room
+    noise and cut the target out of the window.
+    """
+    from sed import config as cfg_mod
+    from sed.audio.onset import OnsetEvent
+    from sed.config import Config
+    from sed.data import library as lib_mod
+    from sed.data.library import Library
+    from sed.data.recorder import ClipTriggerInfo, RecordingSession
+    from sed.data.training_window import load_training_window
+
+    monkeypatch.setattr(cfg_mod, "LIBRARY_DIR", tmp_path / "data_library")
+    monkeypatch.setattr(lib_mod, "LIBRARY_DIR", tmp_path / "data_library")
+
+    sr = 16000
+    lib = Library()
+    cfg = Config()
+    cfg.audio.record_sample_rate = sr
+    cfg.audio.record_channels = [0, 1]
+    session = RecordingSession(cfg, lib.raw_dir("glass"), "glass", "p")
+    rng = np.random.default_rng(0)
+    wave = (rng.standard_normal((sr, 2)) * 0.001).astype(np.float32)
+    # A loud distractor early on channel 1 and the real (quiet) event at 0.6 s.
+    wave[1600:1700, 1] += 0.5
+    wave[9600:9700, :] += 0.05
+    wav, _ = session._save_one(
+        wave,
+        OnsetEvent(sample_idx=9600, strength=0.02, baseline=0.001, channel=0),
+        ClipTriggerInfo(recorded_channels=[0, 1], triggered_channels=[0]),
+        onset_offset_s=0.6,
+    )
+
+    splits = sorted(lib.split_clip(wav))
+    metas = [json.loads(p.with_suffix(".json").read_text(encoding="utf-8")) for p in splits]
+    assert [m["onset_offset_s"] for m in metas] == [0.6, 0.6]
+    for path in splits:
+        _window, start_s = load_training_window(path, sr, 0.4, 0.12)
+        assert start_s == 0.6 - 0.12

@@ -293,6 +293,7 @@ class AudioCapture:
         reinit_on_error: bool = True,
         stall_s: float = 2.0,
         max_backoff_s: float = 2.0,
+        latency: float | None = None,
     ):
         self.sample_rate = sample_rate
         self.channels = channels
@@ -304,6 +305,13 @@ class AudioCapture:
         self.stall_s = float(stall_s)
         self.max_backoff_s = max(0.1, float(max_backoff_s))
         self.blocksize = blocksize
+        # Seconds of input the host buffers between callbacks. None keeps
+        # PortAudio's low-latency default, which the live trigger wants. On the
+        # UMC404HD that default is ~43 ms: one 2048-frame block, so any GIL
+        # pause on another thread (clip writing, spectrogram previews)
+        # overflows it. Recording passes a larger buffer; it costs no delay,
+        # because callbacks still fire once per block.
+        self.latency = latency
         self.ring = RingBuffer(int(ring_seconds * sample_rate), channels=channels)
         self._on_block = on_block
 
@@ -421,6 +429,7 @@ class AudioCapture:
             blocksize=self.blocksize,
             dtype="float32",
             callback=self._audio_callback,
+            **({"latency": self.latency} if self.latency is not None else {}),
         )
 
     def _supervise(self) -> None:

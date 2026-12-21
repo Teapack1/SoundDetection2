@@ -39,7 +39,7 @@ from sed.config import (
     ProjectLayout,
     dump_config_snapshot,
     dump_runtime_settings_from_config,
-    validate_clink_cnn_v2_feature_contract,
+    validate_glass_feature_contract,
     validate_pretrained_feature_contract,
 )
 from sed.train import registry
@@ -753,7 +753,7 @@ def train_project(
     from sed.train.model_lab import materialize_training_config
 
     cfg = materialize_training_config(cfg)
-    validate_clink_cnn_v2_feature_contract(cfg, phase="training")
+    validate_glass_feature_contract(cfg, phase="training")
     layout = ProjectLayout(project_id)
     layout.create()
 

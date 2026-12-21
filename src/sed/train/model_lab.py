@@ -87,6 +87,7 @@ from sed.config import (
     CLINK_CNN_V2_FEATURE_CONTRACT,
     EFFICIENTAT_FAST_NORM_MEAN,
     EFFICIENTAT_FAST_NORM_STD,
+    GLASS_CNN_V3_FEATURE_CONTRACT,
     PROJECTS_DIR,
     REPO_ROOT,
 )
@@ -782,6 +783,28 @@ def curated_architectures() -> list[ArchitectureSpec]:
                             "only once at least two stages train.",
                 },
             ),
+        ),
+        ArchitectureSpec(
+            "glass-cnn-v3", "GlassCNN-v3 (resonance patterns)", "local", "custom",
+            "sed.train.glass_cnn_v3:GlassCNNv3",
+            "Experimental glass identity classifier. Local 2D filters see log power, "
+            "rising edges and spectral contrast before two 2×2 reductions. It combines "
+            "resonances at their original relative positions before temporal pooling. "
+            "Start with 0.4 s of linear 100 Hz–16 kHz audio. Test 0.6 s on longer recordings.",
+            ("clip",),
+            params=(
+                {"name": "pooling", "type": "choice", "default": "attention",
+                 "choices": ["attention", "mean"],
+                 "help": "Use learned time weights or average all time steps equally."},
+                {"name": "local_contrast", "type": "bool", "default": True,
+                 "help": "Include the difference from the local nine-row log-power mean."},
+            ),
+            default_feature={
+                **_contract_as_feature(GLASS_CNN_V3_FEATURE_CONTRACT),
+                "source": "GlassCNN-v3 linear 16 kHz, 400 ms",
+            },
+            tags=("task_specific_candidate", "no_upstream_weights", "short_clip_native",
+                  "openvino_deployable"),
         ),
         ArchitectureSpec("kws-bcresnet", "BC-ResNet", "local", "custom", "sed.train.kws:BCResNet",
                          "Local broadcast-residual KWS template for short spectrograms.", ("clip", "frame"),

@@ -25,8 +25,11 @@ class _FakeCapture:
 
     instances: ClassVar[list] = []
 
-    def __init__(self, sample_rate, channels, device, blocksize, ring_seconds, on_block):
+    def __init__(self, sample_rate, channels, device, blocksize, ring_seconds, on_block,
+                 latency=None):
         from sed.audio.capture import RingBuffer
+
+        self.latency = latency
 
         self.sample_rate = int(sample_rate)
         self.channels = int(channels)
@@ -743,5 +746,18 @@ def test_a_label_change_does_not_block_on_the_writer(engine_env):
         started = time.monotonic()
         engine.set_metadata(label="renamed")
         assert time.monotonic() - started < 5.0
+    finally:
+        engine.stop()
+
+
+def test_recording_opens_the_stream_with_a_large_input_buffer(engine_env):
+    """PortAudio's default ~43 ms buffer overflowed on the UMC404HD whenever the
+    clip writer or previews held the GIL; recording asks for more."""
+    from sed.data.record_engine import RECORD_INPUT_LATENCY_S
+
+    engine, _capture = _start(_cfg())
+    try:
+        assert RECORD_INPUT_LATENCY_S >= 0.2
+        assert _FakeCapture.instances[-1].latency == RECORD_INPUT_LATENCY_S
     finally:
         engine.stop()

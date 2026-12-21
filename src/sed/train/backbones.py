@@ -45,6 +45,7 @@ from sed.config import (
     BACKBONES,
     CLINK_CNN_V2_FEATURE_CONTRACT,
     EFFICIENTAT_PRETRAINED_FEATURE_CONTRACT,
+    GLASS_CNN_V3_FEATURE_CONTRACT,
     MN_DOWNSAMPLE,
     MN_INPUT_CHANNELS,
     MN_NATIVE_BANDS,
@@ -825,6 +826,8 @@ def _builtin_specs() -> dict[str, BackboneSpec]:
                 contract = None
                 if architecture.id == "clink-cnn-v2":
                     contract = dict(CLINK_CNN_V2_FEATURE_CONTRACT)
+                elif architecture.id == "glass-cnn-v3":
+                    contract = dict(GLASS_CNN_V3_FEATURE_CONTRACT)
                 if architecture.weights:
                     for weight in architecture.weights:
                         if weight.expected_feature_contract:
@@ -845,11 +848,22 @@ def _builtin_specs() -> dict[str, BackboneSpec]:
                         )
                     except Exception:  # noqa: BLE001 - metadata only
                         native_frames = MN_NATIVE_FRAMES
+                native_bands = int((contract or {}).get("features.n_mels", MN_NATIVE_BANDS))
+                if contract and contract.get("features.feature_type") == "linear":
+                    from sed.audio.features import feature_band_count
+                    from sed.config import FeaturesCfg
+
+                    features = FeaturesCfg.model_validate({
+                        k.removeprefix("features."): v for k, v in contract.items()
+                        if k.startswith("features.")
+                    })
+                    native_bands = feature_band_count(features, int(contract["model.sample_rate"]))
                 specs[architecture.id] = BackboneSpec(
                     name=architecture.id, family="custom", source=architecture.source,
                     pretrained_available=bool(architecture.weights),
                     input_contract=contract,
-                    native_bands=int((contract or {}).get("features.n_mels", MN_NATIVE_BANDS)),
+                    native_bands=native_bands,
+                    downsample=4 if architecture.id == "glass-cnn-v3" else MN_DOWNSAMPLE,
                     native_frames=int(native_frames),
                     input_channels=int((contract or {}).get("model.channels", architecture.input_channels)),
                     params=[ParamSpec(**p) for p in architecture.params],

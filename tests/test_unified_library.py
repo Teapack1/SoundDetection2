@@ -576,3 +576,56 @@ def test_library_slice_cli(tmp_path, monkeypatch):
     clips = Library().query(label="ambience_bar")
     assert len(clips) == 2
     assert all(c.origin == "sliced" for c in clips)
+
+
+def test_library_slice_venue_session_preserves_channels_and_groups(tmp_path, monkeypatch):
+    from sed.cli import app
+    from sed.data.library import Library
+    from sed.data.splits import split_group_key
+
+    _patch_paths(tmp_path, monkeypatch)
+    masters = tmp_path / "masters"
+    masters.mkdir()
+    sr = 48000
+    left = np.linspace(-0.2, 0.2, 4 * sr, dtype="float32")
+    right = np.full(4 * sr, 0.5, dtype="float32")
+    for name in ("part1.WAV", "part2.wav"):
+        sf.write(masters / name, np.column_stack((left, right)), sr, subtype="PCM_24")
+
+    runner = CliRunner()
+    args = [
+        "library", "slice", str(masters), "--class", "venue_ambience",
+        "--seconds", "0.4", "--hop", "1", "--channel", "0", "--start", "1",
+        "--end", "3", "--session", "venue-a-friday", "--tags", "phone,ai-micro",
+    ]
+    result = runner.invoke(app, [*args, "--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert "4 slice(s) planned" in result.output
+    assert "PCM_24" in result.output
+    assert not (tmp_path / "data_library").exists()
+
+    for _ in range(2):
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, result.output
+    library = Library()
+    clips = library.query(label="venue_ambience")
+    assert len(clips) == 4
+    groups = {
+        split_group_key({"path": clip.relpath, "source_split_group": clip.source_split_group})
+        for clip in clips
+    }
+    assert groups == {"venue-a-friday"}
+    assert {c.source_path for c in clips} == {str(p) for p in masters.iterdir()}
+    for clip in clips:
+        wave, sample_rate = sf.read(clip.absolute_path(library.root))
+        start = clip.recording_counter * sr
+        assert sample_rate == sr
+        assert clip.recorded_channels == [0]
+        assert clip.channel_index == 0
+        assert clip.tags == ["phone", "ai-micro"]
+        assert f"frames {start}:{start + 19200}" in clip.notes
+        np.testing.assert_allclose(wave, left[start : start + 19200], atol=1 / 32768 + 1e-7)
+
+    result = runner.invoke(app, [*args, "--channel", "2", "--dry-run"])
+    assert result.exit_code != 0
+    assert "channel 2 is unavailable" in result.output

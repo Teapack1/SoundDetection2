@@ -1,9 +1,9 @@
 """PyTorch Lightning DataModule for SED training.
 
 Reads the CSVs produced by ``sed dataset compose`` and computes log-mel
-spectrograms with ``MelExtractor``. Augmentation is handled entirely offline
-by ``sed dataset augment`` — the augmented WAVs are referenced as ordinary
-rows in ``train.csv``, so there is no runtime augmentation here.
+spectrograms with the configured feature extractor. Offline augmentation
+produces ordinary WAV rows. Optional crop jitter and SpecAugment apply
+only when drawing examples for training.
 
 ``train.csv`` is the whole train+val pool (no val.csv is composed): ``setup``
 splits it into train/val live, on the fly, seeded by ``cfg.dataset.split_seed``
@@ -294,6 +294,7 @@ class SedDataset(Dataset):
         self.layout = layout
         self.single_label = is_single_label_loss(cfg) if single_label is None else single_label
         self.target_n = window_sample_count(cfg.model.sample_rate, cfg.features.window_seconds)
+        self._crop_jitter_ms = cfg.training.crop_jitter_ms if train else 0
 
         # Window placement for clips longer than the model window. The transient
         # is put `window_lead_in_s` into the window — the geometry the onset-gated
@@ -403,6 +404,7 @@ class SedDataset(Dataset):
             self.cfg.window_lead_in_s(),
             meta=self._meta(path),
             onset_cache=self._onset_cache,
+            crop_jitter_ms=self._crop_jitter_ms,
         )
 
     def __getitem__(self, idx: int):

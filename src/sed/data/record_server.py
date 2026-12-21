@@ -400,7 +400,7 @@ def make_handler(
         # level meter alone cannot tell you whether a footstep would trigger.
         from sed.audio.onset import StreamingSuperflux
         from sed.audio.resample import StreamingResampler
-        from sed.data.record_engine import FluxCalibrator
+        from sed.data.record_engine import RECORD_INPUT_LATENCY_S, FluxCalibrator
 
         o = active.onset
         model_sr = int(active.model.sample_rate)
@@ -473,6 +473,7 @@ def make_handler(
         stream = sd.InputStream(
             device=idx, channels=n_open, samplerate=sample_rate,
             blocksize=blocksize, dtype="float32", callback=callback,
+            latency=RECORD_INPUT_LATENCY_S,
         )
         job["stream"] = stream
         state["meter"] = job

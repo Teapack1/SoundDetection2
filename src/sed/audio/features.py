@@ -720,7 +720,13 @@ def _generic_model_fit_report(
     feat_dim = int(fit.get("feat_dim") or 0)
     in_ch = int(fit.get("input_channels") or input_channels)
     verdicts: list[dict] = []
-    if fmap is None:
+    glass_v3 = backbone == "glass-cnn-v3"
+    if glass_v3 and fmap is not None:
+        pooling = (params or {}).get("pooling", "attention")
+        head = f"spectral fusion → temporal {pooling} → ({feat_dim},) → Linear(num_classes)"
+        verdicts.append({"level": "ok", "text":
+            f"{fmap[0]}×{fmap[1]} local feature map at 4× stride. {head}"})
+    elif fmap is None:
         verdicts.append({"level": "ok", "kind": "vector_embedding", "text":
             f"{backbone} returns a {feat_dim}-d vector embedding directly; "
             "clip training and inference use that embedding without spatial pooling."})
@@ -741,7 +747,7 @@ def _generic_model_fit_report(
     elif pretrained:
         verdicts.append({"level": "warn", "text":
             f"{backbone} has no bundled pretrained weights; training from scratch."})
-    verdicts.extend(_task_verdicts(task, fmap[1] if fmap else None))
+    verdicts.extend(_task_verdicts(task, fmap[1] if fmap and not glass_v3 else None))
     return {
         "backbone": backbone,
         "family": fit.get("family"),
@@ -753,7 +759,7 @@ def _generic_model_fit_report(
         "feat_dim": feat_dim,
         "total_params": fit.get("total_params"),
         "n_stages": fit.get("n_stages"),
-        "head": (
+        "head": head if glass_v3 and fmap is not None else (
             f"vector embedding ({feat_dim},) → Linear(num_classes)"
             if fmap is None else
             f"global avg-pool → ({feat_dim},) → Linear(num_classes)"
@@ -1924,9 +1930,9 @@ def build_feature_extractor(cfg):
     # Config validation catches normal load/snapshot paths. This second guard
     # also covers programmatic callers that mutated a Config in place before
     # entering training, evaluation, calibration, export, or live inference.
-    from sed.config import validate_clink_cnn_v2_feature_contract
+    from sed.config import validate_glass_feature_contract
 
-    validate_clink_cnn_v2_feature_contract(cfg, phase="feature extraction")
+    validate_glass_feature_contract(cfg, phase="feature extraction")
     f = cfg.features
     sr = int(cfg.model.sample_rate)
     # Resolve the one normalization stage once, validating per-band vector

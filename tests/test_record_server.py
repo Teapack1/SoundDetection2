@@ -92,7 +92,9 @@ class _FakeCapture:
 
     instances: ClassVar[list] = []
 
-    def __init__(self, sample_rate, channels, device, blocksize, ring_seconds, on_block):
+    def __init__(self, sample_rate, channels, device, blocksize, ring_seconds, on_block,
+                 latency=None):
+        self.latency = latency
         from sed.audio.capture import RingBuffer
 
         self.sample_rate = int(sample_rate)

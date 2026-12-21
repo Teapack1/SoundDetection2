@@ -1295,12 +1295,13 @@ def _model_selection_augmentation_defaults(
 ) -> dict[str, bool]:
     """Non-destructive data-augmentation defaults for a model workflow.
 
-    Pitch/overlay processing is offline, before composition, so the v2 venue
-    fine-tune rule belongs with recipe selection rather than TrainingCfg. Only
-    fill fields absent from the project TOML; an operator's explicit choice is
-    never overwritten.
+    Preserve exact resonances when selecting GlassCNN-v3 or adapting v2.
+    Only fill fields absent from the project TOML. Pitch and overlay are
+    applied offline, before composition.
     """
-    if str(architecture_id) != "clink-cnn-v2" or str(initialization) != "parent":
+    if architecture_id != "glass-cnn-v3" and not (
+        architecture_id == "clink-cnn-v2" and initialization == "parent"
+    ):
         return {}
     explicit = set(cfg.augmentation.model_fields_set)
     updates: dict[str, bool] = {}
@@ -3556,7 +3557,8 @@ def make_handler(
 
         _TRAIN_INT = ("epochs", "batch_size", "accumulate_grad_batches",
                       "warmup_epochs", "patience", "seed",
-                      "num_workers", "specaugment_freq_mask", "specaugment_time_mask",
+                      "num_workers", "crop_jitter_ms",
+                      "specaugment_freq_mask", "specaugment_time_mask",
                       "fine_tune_warmup_epochs")
         _TRAIN_FLOAT = ("lr_backbone", "lr_head", "weight_decay", "head_dropout",
                         "focal_gamma_pos", "focal_gamma_neg", "lr_layer_decay",
@@ -4548,8 +4550,8 @@ def make_handler(
                     }),
                     "features": target_features,
                 })
-                from sed.config import validate_clink_cnn_v2_feature_contract
-                validate_clink_cnn_v2_feature_contract(
+                from sed.config import validate_glass_feature_contract
+                validate_glass_feature_contract(
                     candidate_cfg, phase="Model Lab selection",
                 )
                 probe = probe_spec(
@@ -5257,6 +5259,10 @@ def make_handler(
             clean: dict = {}
             for k in self._TRAIN_INT:
                 if k in training_over:
+                    if k == "crop_jitter_ms" and type(training_over[k]) is not int:
+                        raise ValueError(
+                            "invalid training settings: crop_jitter_ms must be an integer"
+                        )
                     try:
                         clean[k] = int(training_over[k])
                     except (TypeError, ValueError):
@@ -9114,7 +9120,7 @@ def make_handler(
                 from sed.config import (
                     load_config,
                     update_config_toml_values,
-                    validate_clink_cnn_v2_feature_contract,
+                    validate_glass_feature_contract,
                 )
                 from sed.data.presets import (
                     apply_preset_to_features_cfg,
@@ -9141,7 +9147,7 @@ def make_handler(
                     }),
                     "features": target_features,
                 })
-                validate_clink_cnn_v2_feature_contract(
+                validate_glass_feature_contract(
                     candidate, phase="Audio Features apply",
                 )
                 candidate = validate_config_recipe_params(candidate)

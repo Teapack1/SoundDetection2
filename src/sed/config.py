@@ -112,6 +112,20 @@ CLINK_CNN_V2_FEATURE_CONTRACT: dict[str, Any] = {
 }
 
 
+# Editable scratch starting point. Use a single fixed affine across the
+# frequency sweep so adding treble cannot rescale the lower bins.
+GLASS_CNN_V3_FEATURE_CONTRACT: dict[str, Any] = {
+    **CLINK_CNN_V2_FEATURE_CONTRACT,
+    "features.feature_type": "linear",
+    "features.n_fft": 2048,
+    "features.win_length": 1764,
+    "features.fmin": 100,
+    "features.fmax": 16000,
+    "features.window_seconds": 0.4,
+    "features.scaling_stats": {"mean": [0.0], "std": [5.0]},
+}
+
+
 def clink_cnn_v2_native_deviations(cfg: "Config") -> list[str]:
     """Ways this config departs from ClinkCNN-v2's *native* geometry.
 
@@ -149,8 +163,15 @@ def clink_cnn_v2_feature_mismatches(cfg: "Config") -> list[str]:
     """
     if str(cfg.model.backbone) != "clink-cnn-v2":
         return []
+    return _glass_feature_mismatches(cfg)
+
+
+def _glass_feature_mismatches(cfg: "Config") -> list[str]:
+    """The two glass encoders accept the same mono spectrogram geometries."""
     mismatches: list[str] = []
     f = cfg.features
+    if cfg.model.backbone == "glass-cnn-v3" and f.compression != "log":
+        mismatches.append(f"features.compression={f.compression!r} (expected 'log')")
     if str(f.frontend) != "efficientat":
         mismatches.append(
             f"features.frontend={f.frontend!r} (expected 'efficientat')"
@@ -172,7 +193,7 @@ def clink_cnn_v2_feature_mismatches(cfg: "Config") -> list[str]:
             f"features.stft_engine={f.stft_engine!r} (expected 'librosa')"
         )
     if bool(f.pcen):
-        mismatches.append("features.pcen=True (ClinkCNN-v2 experiments use log power)")
+        mismatches.append("features.pcen=True (glass encoders use log power)")
     if bool(f.db_norm):
         mismatches.append("features.db_norm=True (legacy dB image normalization is unsupported)")
     if not bool(f.log_power):
@@ -187,8 +208,7 @@ def clink_cnn_v2_feature_mismatches(cfg: "Config") -> list[str]:
     if not mismatches:
         from sed.audio.features import feature_band_count, feature_frame_count_for_cfg
 
-        # The frequency pyramid and temporal attentive pooling do have real
-        # limits: outside these the trunk cannot produce an embedding at all.
+        # Both glass encoders enforce these input bounds at construction.
         bands = feature_band_count(f, int(cfg.model.sample_rate))
         frames = feature_frame_count_for_cfg(cfg)
         if not 32 <= int(bands) <= 1024:
@@ -219,6 +239,15 @@ def validate_clink_cnn_v2_feature_contract(
             + ". Use a mono 44.1 kHz, 0.4-second ClinkCNN-v2 Audio Features "
             "preset; the native recommendation is 128x81 Kaldi/HTK log-mel."
         )
+
+
+def validate_glass_feature_contract(cfg: "Config", *, phase: str = "configuration") -> None:
+    if str(cfg.model.backbone) != "glass-cnn-v3":
+        validate_clink_cnn_v2_feature_contract(cfg, phase=phase)
+        return
+    mismatches = _glass_feature_mismatches(cfg)
+    if mismatches:
+        raise ValueError(f"GlassCNN-v3 frontend rejected during {phase}: " + "; ".join(mismatches))
 
 
 # Backbones the trainer can build, with whether AudioSet-pretrained weights are
@@ -1110,6 +1139,8 @@ class DatasetCfg(BaseModel):
 
 
 class TrainingCfg(BaseModel):
+    # Training-only random onset offsets, bounded by the available source audio.
+    crop_jitter_ms: int = Field(default=0, ge=0)
     batch_size: int = 64
     # Number of physical microbatches accumulated before one optimizer step.
     # Effective batch = batch_size * accumulate_grad_batches.
@@ -2162,7 +2193,7 @@ class Config(BaseModel):
 
     @model_validator(mode="after")
     def _check_fixed_model_feature_contract(self) -> "Config":
-        validate_clink_cnn_v2_feature_contract(self)
+        validate_glass_feature_contract(self)
         return self
 
     @model_validator(mode="after")

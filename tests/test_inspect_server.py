@@ -3793,6 +3793,7 @@ def test_library_tab_renders_dataset_designer_controls(tmp_path):
         "const TRAIN_FLOAT_FIELDS =", 1,
     )[1].split(";", 1)[0]
     assert 'enableField("train-negative_weight-field"' not in html
+    assert '"crop_jitter_ms"' in html.split("const TRAIN_INT_FIELDS =", 1)[1].split(";", 1)[0]
     for field_id in (
         "train-weight_decay",
         "train-warmup_epochs",
@@ -3805,6 +3806,7 @@ def test_library_tab_renders_dataset_designer_controls(tmp_path):
         "train-focal_gamma_pos",
         "train-focal_gamma_neg",
         "train-class_balance",
+        "train-crop_jitter_ms",
         "train-mixup_alpha",
         "train-specaugment_enabled",
         "train-specaugment_freq_mask",
@@ -5612,6 +5614,14 @@ def test_train_start_rejects_invalid_ui_overrides_before_writing(tmp_path, monke
         assert "accumulate_grad_batches = 0" not in layout.config_toml.read_text(
             encoding="utf-8",
         )
+        for invalid in (-1, 0.5):
+            status, payload = _post_json_status(
+                f"http://127.0.0.1:{port}/api/train/start",
+                {"training": {"crop_jitter_ms": invalid}},
+            )
+            assert status == 400
+            assert "crop_jitter_ms" in payload["error"]
+            assert load_config("p").training.crop_jitter_ms == 0
     finally:
         httpd.shutdown()
 
@@ -5755,6 +5765,7 @@ def test_train_start_persists_valid_ui_overrides_and_reloads_config(tmp_path, mo
             },
         )
         assert stale_preview["training"]["class_balance"] == "off"
+        assert stale_preview["training"]["crop_jitter_ms"] == 0
 
         payload = _post_json(
             f"http://127.0.0.1:{port}/api/train/start",
@@ -5764,6 +5775,7 @@ def test_train_start_persists_valid_ui_overrides_and_reloads_config(tmp_path, mo
                     "epochs": 7,
                     "batch_size": 12,
                     "accumulate_grad_batches": 3,
+                    "crop_jitter_ms": 35,
                     "lr_backbone": 0.0003,
                     "lr_head": 0.0003,
                     "loss": "categorical_crossentropy",
@@ -5793,6 +5805,7 @@ def test_train_start_persists_valid_ui_overrides_and_reloads_config(tmp_path, mo
         assert saved.training.epochs == 7
         assert saved.training.batch_size == 12
         assert saved.training.accumulate_grad_batches == 3
+        assert saved.training.crop_jitter_ms == 35
         assert saved.training.lr_backbone == pytest.approx(0.0003)
         assert saved.training.lr_head == pytest.approx(0.0003)
         assert saved.training.loss == "categorical_crossentropy"
@@ -5811,6 +5824,7 @@ def test_train_start_persists_valid_ui_overrides_and_reloads_config(tmp_path, mo
 
         refreshed = _api_get(port, "/api/train/config")
         assert refreshed["training"]["epochs"] == 7
+        assert refreshed["training"]["crop_jitter_ms"] == 35
         assert refreshed["batching"] == {
             "physical_batch_size": 12,
             "accumulate_grad_batches": 3,

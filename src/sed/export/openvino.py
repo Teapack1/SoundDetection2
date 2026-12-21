@@ -18,7 +18,7 @@ from sed.audio.features import (
     feature_channels,
     feature_frame_count_for_cfg,
 )
-from sed.config import Config, ProjectLayout, validate_clink_cnn_v2_feature_contract
+from sed.config import Config, ProjectLayout, validate_glass_feature_contract
 from sed.train.lit_module import SedLitModule, load_classes
 
 log = logging.getLogger(__name__)
@@ -210,7 +210,7 @@ def export_project(
     runtime loads by default; ``None`` auto-picks INT8 when built, else FP16.
     """
     build = resolve_export_targets(targets)   # validates first, before any work
-    validate_clink_cnn_v2_feature_contract(cfg, phase="export")
+    validate_glass_feature_contract(cfg, phase="export")
     layout = ProjectLayout(project_id)
     if ckpt_path is None:
         ckpt_path = layout.models_dir / "current.ckpt"
