@@ -251,6 +251,16 @@ def generated_clip_matches_recipe(
     signed with volatile UI fields like rule counts; for those, fall back to
     checking the stored augmentation settings, labels, and source filenames.
     """
+    if (
+        settings.get("mask_mode") == "matched"
+        and settings.get("overlay_enabled", True)
+        and settings.get("mask_filter_enabled", True)
+        and "mask_mix_sample_rate_hz" not in meta
+    ):
+        # Older clips may use the legacy gate or the original matched recipe
+        # that could lose bandwidth because of a rejected candidate.
+        return False
+
     params = meta.get("augmentation_params") if isinstance(meta.get("augmentation_params"), dict) else {}
     expected_sig = recipe_signature(recipe, settings, frozen_test=frozen_test)
     sidecar_sig = str(meta.get("recipe_signature") or params.get("recipe_signature") or "")

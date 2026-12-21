@@ -362,3 +362,23 @@ def test_narrower_candidate_can_win_when_wider_one_is_rejected():
     assert _matched_overlay_mix(
         cfg, random.Random(7), target, rate, lambda: next(draws, None),
     ) is None
+
+
+def test_matched_recipe_requires_bandwidth_provenance_to_reuse_generated_clip():
+    from sed.data.augment import generated_clip_matches_recipe, recipe_signature
+
+    recipe = _recipe()
+    legacy_meta = {"augmentation_settings": {"mask_filter_enabled": True}}
+    legacy_settings = {"mask_filter_enabled": True, "mask_mode": "legacy"}
+    matched_settings = {**legacy_settings, "mask_mode": "matched"}
+    assert generated_clip_matches_recipe(legacy_meta, recipe, legacy_settings)
+    assert not generated_clip_matches_recipe(legacy_meta, recipe, matched_settings)
+
+    previously_matched = {
+        "augmentation_settings": matched_settings,
+        "recipe_signature": recipe_signature(recipe, matched_settings),
+    }
+    assert not generated_clip_matches_recipe(previously_matched, recipe, matched_settings)
+    assert generated_clip_matches_recipe(
+        {**previously_matched, "mask_mix_sample_rate_hz": 48000}, recipe, matched_settings,
+    )
