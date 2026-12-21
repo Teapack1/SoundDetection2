@@ -1619,13 +1619,13 @@ class AugmentationCfg(BaseModel):
     #     mel bands, draw a target margin from `mask_margin_db_range`, set the
     #     background gain so that `mask_band_coverage` of the bands sit exactly
     #     that far above it, and keep the best-suited of
-    #     `mask_candidate_attempts` backgrounds (the one that covers the
-    #     target's bands most evenly). Difficulty is controlled directly, so no
-    #     mix is rejected and no mix buries the target by accident.
+    #     `mask_candidate_attempts` backgrounds. Prefer the widest usable
+    #     shared sample rate, then the most even coverage within that rate.
+    #     Skip the mix if no candidate meets the boost and SNR limits.
     #   "legacy" — draw a broadband SNR from `snr_db_range`, then accept or
     #     reject with the top-`mask_band_count` gates below. Kept so older
     #     recipes regenerate the same way and for comparison runs.
-    mask_mode: Literal["matched", "legacy"] = "matched"
+    mask_mode: Literal["matched", "legacy"] = "legacy"
     # Margin (dB) the covered share of the target's bands keeps above the
     # background. 0 = those bands sit level with the background.
     mask_margin_db_range: tuple[float, float] = (0.0, 12.0)

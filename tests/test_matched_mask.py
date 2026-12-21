@@ -1,6 +1,8 @@
 """Smart mask, matched mode: all-band margin and background matching."""
 
 import json
+import random
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -147,7 +149,7 @@ def test_silent_or_over_boosted_backgrounds_are_unusable():
 # ---------------------------------------------------------------------------
 
 
-def _setup_library(tmp_path, monkeypatch, overlays: dict[str, np.ndarray]):
+def _setup_library(tmp_path, monkeypatch, overlays, *, bases=None):
     from sed import config as cfg_mod
     from sed.data import library as lib_mod
     from sed.data.library import Library
@@ -156,13 +158,16 @@ def _setup_library(tmp_path, monkeypatch, overlays: dict[str, np.ndarray]):
     monkeypatch.setattr(cfg_mod, "LIBRARY_DIR", tmp_path / "data_library")
     lib_mod.LIBRARY_DIR = cfg_mod.LIBRARY_DIR
     cfg_mod.ProjectLayout("p").create()
-    for i in range(3):
-        path = tmp_path / f"glass_{i}.wav"
-        sf.write(str(path), _clink(20 + i), SR)
-        Library().import_clip(path, label="glass", project_id="p")
-    for name, wave in overlays.items():
+    if bases is None:
+        bases = {f"glass_{i}": (_clink(20 + i), SR) for i in range(3)}
+    for name, (wave, rate) in bases.items():
         path = tmp_path / f"{name}.wav"
-        sf.write(str(path), wave, SR)
+        sf.write(str(path), wave, rate)
+        Library().import_clip(path, label="glass", project_id="p")
+    for name, audio in overlays.items():
+        wave, rate = audio if isinstance(audio, tuple) else (audio, SR)
+        path = tmp_path / f"{name}.wav"
+        sf.write(str(path), wave, rate)
         Library().import_clip(path, label="ambience", project_id="p")
 
 
@@ -197,7 +202,8 @@ def test_matched_recipe_keeps_every_mix_inside_the_margin_range(tmp_path, monkey
     cfg.augmentation.samples_per_source = 2
     cfg.augmentation.pitch_shift_enabled = False
     cfg.augmentation.mix_map_enabled = False
-    assert cfg.augmentation.mask_mode == "matched"
+    assert cfg.augmentation.mask_mode == "legacy"
+    cfg.augmentation.mask_mode = "matched"
     cfg.augmentation.mask_margin_db_range = (2.0, 8.0)
 
     counts = materialize_library_recipes(cfg, "p", [_recipe()], seed=7, run_prefix="m")
@@ -263,4 +269,96 @@ def test_ui_settings_accept_matched_mode_fields():
     assert out["mask_max_boost_db"] is None
 
     bad = _normalise_augmentation_settings({"mask_mode": "nonsense"}, cfg)
-    assert bad["mask_mode"] == "matched"
+    assert bad["mask_mode"] == "legacy"
+
+
+def _wide_config():
+    from sed.config import Config
+
+    return Config.model_validate({
+        "dataset": {"target_classes": ["_negative", "glass"]},
+        "model": {"sample_rate": 48000},
+        "features": {"fmax": 23000.0},
+        "augmentation": {
+            "mask_mode": "matched",
+            "samples_per_source": 1,
+            "pitch_shift_enabled": False,
+            "mix_map_enabled": False,
+            "mask_margin_db_range": [4.0, 7.0],
+        },
+    })
+
+
+def test_mixed_rate_recipe_preserves_wideband_audio_and_provenance(tmp_path, monkeypatch):
+    from sed.data.augment import materialize_library_recipes
+
+    rate = 48000
+    t = np.arange(rate // 5) / rate
+    target = np.zeros(19200, dtype=np.float32)
+    target[4800:14400] = (
+        0.14 * np.sin(2 * np.pi * 21000 * t) + 0.03 * np.sin(2 * np.pi * 3200 * t)
+    ) * np.exp(-15 * t)
+    background = np.random.default_rng(42).normal(0, 0.025, rate).astype(np.float32)
+    _setup_library(
+        tmp_path, monkeypatch,
+        {"silent16": (np.zeros(16000), 16000), "wide48": (background, rate)},
+        bases={"wide_clink": (target, rate)},
+    )
+    cfg = _wide_config()
+    outputs = []
+    for prefix in ("first", "repeat"):
+        counts = materialize_library_recipes(
+            cfg, "p", [_recipe()], seed=11, run_prefix=prefix, replace=True,
+        )
+        assert counts["glass"]["overlay"] == 1
+        root = tmp_path / "data_library" / "derived" / "p" / "trainval" / "glass"
+        wave, actual_sr = sf.read(next(root.glob("*.wav")))
+        meta, = _sidecars(tmp_path)
+        assert meta["mask_candidates_drawn"] == cfg.augmentation.mask_candidate_attempts
+        assert 0 < meta["mask_candidates_usable"] < meta["mask_candidates_drawn"]
+        assert meta["base_source"].endswith("wide_clink.wav")
+        assert meta["overlay_source"].endswith("wide48.wav")
+        assert actual_sr == meta["mask_mix_sample_rate_hz"] == rate
+        assert meta["mask_target_sample_rate_hz"] == meta["mask_overlay_sample_rate_hz"] == rate
+        assert meta["mask_analysis_fmax_hz"] == 23000
+        assert meta["mask_active_band_hz_range"][1] >= 20000
+        assert meta["mask_band_margin_db"] == pytest.approx(meta["mask_target_margin_db"], abs=0.05)
+        # Compare actual 21 kHz content, rather than only the WAV header.
+        hz = np.fft.rfftfreq(len(wave), 1 / rate)
+        bin_21k = int(np.argmin(np.abs(hz - 21000)))
+        original = np.abs(np.fft.rfft(target))[bin_21k]
+        mixed = np.abs(np.fft.rfft(wave))[bin_21k]
+        assert mixed >= 0.8 * original
+        outputs.append((wave, meta["overlay_source"], meta["mask_target_margin_db"]))
+    np.testing.assert_array_equal(outputs[0][0], outputs[1][0])
+    assert outputs[0][1:] == outputs[1][1:]
+
+
+def test_narrower_candidate_can_win_when_wider_one_is_rejected():
+    from sed.audio.resample import resample_audio
+    from sed.data.augment import _matched_overlay_mix, set_augment_features
+
+    cfg = _wide_config()
+    set_augment_features(cfg)
+    rate = 48000
+    target = resample_audio(_clink(), SR, rate)
+    noise = np.random.default_rng(2).normal(0, 0.02, 16000).astype(np.float32)
+    cfg.augmentation.mask_candidate_attempts = 2
+    wide = (np.zeros(rate, dtype=np.float32), rate, Path("silent48.wav"))
+    narrow = (noise, 16000, Path("usable16.wav"))
+    draws = iter([wide, narrow])
+    result = _matched_overlay_mix(cfg, random.Random(7), target, rate, lambda: next(draws, None))
+    assert result is not None
+    assert result["overlay_path"] == narrow[2]
+    assert result["final_sr"] == result["masking"]["mask_overlay_sample_rate_hz"] == 16000
+    assert result["masking"]["mask_analysis_fmax_hz"] == 8000
+    assert result["masking"]["mask_active_band_hz_range"][1] < 8000
+    assert result["masking"]["mask_band_margin_db"] == pytest.approx(
+        result["masking"]["mask_target_margin_db"], abs=0.05,
+    )
+
+    cfg.augmentation.mask_min_effective_snr_db = 100.0
+    draws = iter([wide, narrow])
+    assert _matched_overlay_mix(
+        cfg, random.Random(7), target, rate, lambda: next(draws, None),
+    ) is None

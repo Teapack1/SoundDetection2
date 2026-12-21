@@ -7272,10 +7272,10 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
 
                 <div class="augment-settings-grid mask-grid" style="grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 0.65rem;">
                   <label class="setting-field">
-                    <span class="setting-head"><span class="tip" data-tip="matched: the background level is set from the target's band margin and the best-suited background is chosen (Resulting Mix SNR is not used). legacy: random broadband SNR plus the mean / p25 / worst-band gates.">mode</span></span>
+                    <span class="setting-head"><span class="tip" data-tip="matched: the background level is set from the target's band margin and the widest usable pair is preferred, then the most even band coverage (Resulting Mix SNR is not used). legacy: random broadband SNR plus the mean / p25 / worst-band gates.">mode</span></span>
                     <select id="aug-setting-mask-mode" data-disabled-by="aug-setting-mask-filter-enabled" style="padding: 0.42rem 0.5rem; font-size: 0.85rem;">
-                      <option value="matched">matched</option>
                       <option value="legacy">legacy</option>
+                      <option value="matched">matched</option>
                     </select>
                   </label>
                   <label class="setting-field" data-mask-mode="matched">
@@ -11396,7 +11396,7 @@ function updateAugmentationSettingState() {
         group.classList.toggle("disabled", !enabled);
     });
     const maskOn = globalEnabled && inputChecked("aug-setting-overlay-enabled") && inputChecked("aug-setting-mask-filter-enabled");
-    const maskMode = inputValue("aug-setting-mask-mode", "matched");
+    const maskMode = inputValue("aug-setting-mask-mode", "legacy");
     document.querySelectorAll("[data-mask-mode]").forEach(field => {
         field.style.display = field.dataset.maskMode === maskMode ? "" : "none";
     });
@@ -11463,7 +11463,7 @@ function collectAugmentationSettings() {
         mix_map_enabled: inputChecked("aug-setting-mix-map-enabled"),
         transient_window_ms: inputNumber("aug-setting-transient-window-ms", augDefault("transient_window_ms", 100)),
         mask_filter_enabled: inputChecked("aug-setting-mask-filter-enabled"),
-        mask_mode: inputValue("aug-setting-mask-mode", augDefault("mask_mode", "matched")),
+        mask_mode: inputValue("aug-setting-mask-mode", augDefault("mask_mode", "legacy")),
         mask_margin_db_range: [
             inputNumber("aug-setting-mask-margin-min", marginRange[0]),
             inputNumber("aug-setting-mask-margin-max", marginRange[1]),
