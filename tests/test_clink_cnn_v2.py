@@ -421,6 +421,7 @@ def test_exports_to_openvino_with_dynamic_batch(
 ):
     ov = pytest.importorskip("openvino")
     from sed.export.openvino import _export_onnx, convert_onnx_to_ir
+    from sed.runtime.backends import openvino_cpu_config
 
     model = SedModel(
         "clink-cnn-v2",
@@ -433,7 +434,9 @@ def test_exports_to_openvino_with_dynamic_batch(
     onnx_path = tmp_path / f"clink-cnn-v2-{profile}.onnx"
     _export_onnx(model, onnx_path, n_bands, n_frames)
     ir = convert_onnx_to_ir(onnx_path, n_bands, n_frames)
-    compiled = ov.Core().compile_model(ir, "CPU")
+    # Compiled as the runtime compiles (precision pinned to f32): the plugin
+    # default is bfloat16 on CPUs that support it.
+    compiled = ov.Core().compile_model(ir, "CPU", openvino_cpu_config())
     assert compiled.input(0).partial_shape[0].is_dynamic
     assert compiled.input(0).partial_shape[1:].to_shape() == [1, n_bands, n_frames]
     for batch_size in (1, 2):
