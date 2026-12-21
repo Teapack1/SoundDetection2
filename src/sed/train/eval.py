@@ -1436,6 +1436,18 @@ _AUDIT_MASK_BINS: list[tuple[float, float, str]] = [
     (20.0, float("inf"), "≥20"),
 ]
 
+# All-band margin (dB): the margin that 90% (the configured coverage) of the
+# base transient's own mel bands keep above the overlay. Negative = more than
+# a tenth of the target's bands are under the overlay.
+_AUDIT_BAND_MARGIN_BINS: list[tuple[float, float, str]] = [
+    (float("-inf"), -10.0, "<-10"),
+    (-10.0, -5.0, "-10–-5"),
+    (-5.0, 0.0, "-5–0"),
+    (0.0, 5.0, "0–5"),
+    (5.0, 10.0, "5–10"),
+    (10.0, float("inf"), "≥10"),
+]
+
 # Effective broadband SNR (dB): recognition falls off hard below −10 dB, so the
 # bins expose the negative floor rather than lumping it into "<0".
 _AUDIT_SNR_BINS: list[tuple[float, float, str]] = [
@@ -1483,6 +1495,7 @@ def _gather_derived_rows(project_id: str) -> list[dict]:
                 "recipe_id": str(meta.get("recipe_id") or params.get("recipe_id") or ""),
                 "recipe_label": recipe_label,
                 "masking_score_db": meta.get("masking_score_db"),
+                "mask_band_margin_db": meta.get("mask_band_margin_db"),
                 "effective_snr_db": meta.get("effective_snr_db", params.get("effective_snr_db")),
             })
     return rows
@@ -1659,6 +1672,7 @@ def audit_augmented(
             "recipe_id": row["recipe_id"],
             "recipe_label": row.get("recipe_label") or "",
             "masking_score_db": row["masking_score_db"],
+            "mask_band_margin_db": row.get("mask_band_margin_db"),
             "effective_snr_db": row["effective_snr_db"],
             "seen_in_training": str(Path(row["path"]).resolve()) in seen_paths,
         }
@@ -1693,6 +1707,9 @@ def audit_augmented(
             "overall": _rate_table(lambda c: "all"),
             "by_recipe": _rate_table(lambda c: c["recipe_label"] or c["recipe_id"] or "(no recipe)"),
             "by_mask_bin": _rate_table(lambda c: _bin_label(c["masking_score_db"], _AUDIT_MASK_BINS)),
+            "by_band_margin_bin": _rate_table(
+                lambda c: _bin_label(c["mask_band_margin_db"], _AUDIT_BAND_MARGIN_BINS)
+            ),
             "by_effective_snr_bin": _rate_table(lambda c: _bin_label(c["effective_snr_db"], _AUDIT_SNR_BINS)),
             "by_split": _rate_table(lambda c: c["split"]),
         },

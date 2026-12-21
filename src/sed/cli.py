@@ -2772,6 +2772,8 @@ def evaluate_augmented_cmd(
 
     _print_table("recognition by recipe", summary["by_recipe"])
     _print_table("recognition by mean-mask dB bin", summary["by_mask_bin"])
+    if "by_band_margin_bin" in summary:
+        _print_table("recognition by all-band (90%) margin dB bin", summary["by_band_margin_bin"])
     _print_table("recognition by effective-SNR dB bin", summary["by_effective_snr_bin"])
     if report.get("skipped_labels"):
         console.print(

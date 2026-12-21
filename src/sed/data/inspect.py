@@ -2906,6 +2906,8 @@ def _augmentation_search_text(card: dict) -> str:
         card.get("masking_score_db", ""),
         card.get("masking_score_p25_db", ""),
         card.get("masking_score_min_db", ""),
+        card.get("mask_band_margin_db", ""),
+        card.get("mask_mode", ""),
         card.get("effective_snr_db", ""),
         card.get("audit_pred", ""),
         "model-miss" if card.get("audit_correct") is False else "",
@@ -3089,14 +3091,40 @@ def _format_meta_html(card: dict) -> str:
                     mask_tip += f"\nworst-band mask: {float(worst):+.1f} dB"
                 aug_parts.append(
                     f"<span class='tip {cls_mask}' data-tip='{_tip_attr(mask_tip)}'>"
-                    f"mask {m:+0.1f} dB</span>"
+                    f"top-band mask {m:+0.1f} dB</span>"
                 )
             else:
-                aug_parts.append(f"<span class='{cls_mask}'>mask {m:+0.1f} dB</span>")
+                aug_parts.append(f"<span class='{cls_mask}'>top-band mask {m:+0.1f} dB</span>")
             if p25 is not None:
                 aug_parts.append(f"p25 {float(p25):+0.1f}dB")
             if worst is not None:
                 aug_parts.append(f"worst {float(worst):+0.1f}dB")
+
+        # All-band margin: what share of the target's own bands stays clear.
+        bm = card.get("mask_band_margin_db")
+        if bm is not None:
+            bm = float(bm)
+            cov = card.get("mask_band_coverage")
+            cov_pct = int(round(float(cov) * 100)) if cov is not None else 90
+            cls_band = "mask-good" if bm >= 3 else "mask-warn" if bm >= 0 else "mask-bad"
+            band_tip = (
+                f"{cov_pct}% of the target's bands are at least {bm:+.1f} dB above the overlay"
+            )
+            clear = card.get("mask_band_clear_fraction")
+            if clear is not None:
+                band_tip += f"\nbands above the overlay: {float(clear):.0%}"
+            n_active = card.get("mask_active_band_count")
+            if n_active is not None:
+                band_tip += f"\nactive target bands: {int(n_active)}"
+            spread = card.get("mask_band_margin_spread_db")
+            if spread is not None:
+                band_tip += f"\nmedian band is {float(spread):.1f} dB clearer (spread)"
+            if card.get("mask_mode"):
+                band_tip += f"\nsmart mask mode: {card.get('mask_mode')}"
+            aug_parts.append(
+                f"<span class='tip {cls_band}' data-tip='{_tip_attr(band_tip)}'>"
+                f"bands{cov_pct} {bm:+0.1f} dB</span>"
+            )
 
         eff = card.get("effective_snr_db")
         if eff is not None:
@@ -4203,6 +4231,12 @@ def _build_panels_from_augmented(
             "masking_score_min_db": meta.get("masking_score_min_db"),
             "mask_target_db": meta.get("mask_target_db"),
             "mask_background_db": meta.get("mask_background_db"),
+            "mask_mode": meta.get("mask_mode"),
+            "mask_band_margin_db": meta.get("mask_band_margin_db"),
+            "mask_band_margin_spread_db": meta.get("mask_band_margin_spread_db"),
+            "mask_band_clear_fraction": meta.get("mask_band_clear_fraction"),
+            "mask_band_coverage": meta.get("mask_band_coverage"),
+            "mask_active_band_count": meta.get("mask_active_band_count"),
             "effective_snr_db": meta.get("effective_snr_db", params.get("effective_snr_db")),
             "mix_png": str(wav.with_suffix(".mix.png")) if wav.with_suffix(".mix.png").exists() else "",
             **_audit_card_fields(audit_clips.get(str(wav))),
@@ -5949,6 +5983,7 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
 .augment-settings-panel { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0.65rem; }
 .augment-group { border: 1px solid var(--bd); border-radius: 8px; padding: 0.55rem; background: var(--surface); display: grid; gap: 0.45rem; min-width: 0; }
 .augment-group.disabled { background: var(--surface-2); color: var(--tx-faint); opacity: 0.72; }
+.augment-settings-panel input:disabled:not([type="checkbox"]), .augment-settings-panel select:disabled { opacity: 0.5; cursor: not-allowed; }
 .augment-group.disabled input:not([type="checkbox"]) { background: var(--surface-4); color: var(--tx-faint); cursor: not-allowed; }
 .augment-group-title { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; font-size: 0.75rem; font-weight: 800; color: var(--tx-2); text-transform: uppercase; position: relative; z-index: 1; }
 .augment-group-title label.check { pointer-events: auto; cursor: pointer; }
@@ -7231,24 +7266,50 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
                 </div>
 
                 <div class="augment-group-title" style="margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--bd-2); margin-bottom: 0.5rem;">
-                  <span class="tip" data-tip="Acts as a smart advanced selector to reject overlays that would bury the target sound, finding an overlay that fits perfectly. (Requires Overlay to be enabled)">Smart Mask Filter</span>
+                  <span class="tip" data-tip="Keeps the target audible in its own bands. Matched mode (default): for each target clip, try several backgrounds, set each one's level so a chosen share of the target's bands stays a drawn margin above it, and keep the background that covers the target's bands most evenly. Legacy mode: draw a broadband SNR and accept or reject with the top-band gates. (Requires Overlay to be enabled)">Smart Mask</span>
                   <label class="check"><input id="aug-setting-mask-filter-enabled" type="checkbox" data-disabled-by="aug-setting-overlay-enabled"> enabled</label>
                 </div>
 
                 <div class="augment-settings-grid mask-grid" style="grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 0.65rem;">
                   <label class="setting-field">
-                    <span class="setting-head"><span class="tip" data-tip="Overlay candidates to try per base clip before keeping the best acceptable mix or skipping.">attempts</span></span>
-                    <input id="aug-setting-mask-candidate-attempts" type="number" step="1" min="1" data-disabled-by="aug-setting-mask-filter-enabled" style="padding: 0.42rem 0.5rem; font-size: 0.85rem;">
+                    <span class="setting-head"><span class="tip" data-tip="matched: the background level is set from the target's band margin and the best-suited background is chosen (Resulting Mix SNR is not used). legacy: random broadband SNR plus the mean / p25 / worst-band gates.">mode</span></span>
+                    <select id="aug-setting-mask-mode" data-disabled-by="aug-setting-mask-filter-enabled" style="padding: 0.42rem 0.5rem; font-size: 0.85rem;">
+                      <option value="matched">matched</option>
+                      <option value="legacy">legacy</option>
+                    </select>
+                  </label>
+                  <label class="setting-field" data-mask-mode="matched">
+                    <span class="setting-head"><span class="tip" data-tip="Matched mode. Range the band margin is drawn from, in dB: how far the covered share of the target's bands stays above the background. 0 = level with it; higher = easier.">band margin dB</span></span>
+                    <span class="setting-pair">
+                      <input id="aug-setting-mask-margin-min" type="number" step="0.5" data-disabled-by="aug-setting-mask-filter-enabled" style="padding: 0.42rem 0.5rem; font-size: 0.85rem;">
+                      <input id="aug-setting-mask-margin-max" type="number" step="0.5" data-disabled-by="aug-setting-mask-filter-enabled" style="padding: 0.42rem 0.5rem; font-size: 0.85rem;">
+                    </span>
+                  </label>
+                  <label class="setting-field" data-mask-mode="matched">
+                    <span class="setting-head"><span class="tip" data-tip="Matched mode. Share of the target's bands that must keep the margin. 0.9 = 90% of the bands, i.e. the 10th-percentile band margin is controlled.">band coverage</span></span>
+                    <input id="aug-setting-mask-band-coverage" type="number" step="0.05" min="0.05" max="1" data-disabled-by="aug-setting-mask-filter-enabled" style="padding: 0.42rem 0.5rem; font-size: 0.85rem;">
+                  </label>
+                  <label class="setting-field" data-mask-mode="matched">
+                    <span class="setting-head"><span class="tip" data-tip="Matched mode. A mel band counts as part of the target when it is within this many dB of the target's strongest band and rises above the clip's own pre-onset level.">active range dB</span></span>
+                    <input id="aug-setting-mask-active-range-db" type="number" step="1" min="1" data-disabled-by="aug-setting-mask-filter-enabled" style="padding: 0.42rem 0.5rem; font-size: 0.85rem;">
+                  </label>
+                  <label class="setting-field" data-mask-mode="matched">
+                    <span class="setting-head"><span class="tip" data-tip="Matched mode. A background is not boosted by more than this; one that would need more is nearly silent where the target is. Blank = no limit.">max boost dB</span></span>
+                    <input id="aug-setting-mask-max-boost-db" type="number" step="1" placeholder="none" data-disabled-by="aug-setting-mask-filter-enabled" style="padding: 0.42rem 0.5rem; font-size: 0.85rem;">
                   </label>
                   <label class="setting-field">
+                    <span class="setting-head"><span class="tip" data-tip="Matched: backgrounds compared per target clip; the best-suited one is kept (1 = random background, margin still controlled). Legacy: overlay candidates to try before keeping the best acceptable mix or skipping.">attempts</span></span>
+                    <input id="aug-setting-mask-candidate-attempts" type="number" step="1" min="1" data-disabled-by="aug-setting-mask-filter-enabled" style="padding: 0.42rem 0.5rem; font-size: 0.85rem;">
+                  </label>
+                  <label class="setting-field" data-mask-mode="legacy">
                     <span class="setting-head"><span class="tip" data-tip="Average margin where the base transient sits above the overlay in active bands. Blank disables this gate.">mean mask dB</span></span>
                     <input id="aug-setting-mask-min-mean-db" type="number" step="0.5" placeholder="optional" data-disabled-by="aug-setting-mask-filter-enabled" style="padding: 0.42rem 0.5rem; font-size: 0.85rem;">
                   </label>
-                  <label class="setting-field">
+                  <label class="setting-field" data-mask-mode="legacy">
                     <span class="setting-head"><span class="tip" data-tip="Lower-quartile band margin. Helps catch mixes where only a few bands remain clear. Blank disables.">p25 mask dB</span></span>
                     <input id="aug-setting-mask-min-p25-db" type="number" step="0.5" placeholder="optional" data-disabled-by="aug-setting-mask-filter-enabled" style="padding: 0.42rem 0.5rem; font-size: 0.85rem;">
                   </label>
-                  <label class="setting-field">
+                  <label class="setting-field" data-mask-mode="legacy">
                     <span class="setting-head"><span class="tip" data-tip="Minimum margin for the weakest transient band. Negative values allow harder mixes. Blank disables.">worst-band dB</span></span>
                     <input id="aug-setting-mask-min-band-db" type="number" step="0.5" placeholder="optional" data-disabled-by="aug-setting-mask-filter-enabled" style="padding: 0.42rem 0.5rem; font-size: 0.85rem;">
                   </label>
@@ -7256,7 +7317,7 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
                     <span class="setting-head"><span class="tip" data-tip="Broadband base-vs-overlay floor inside the transient window. Catches globally buried mixes. Blank disables.">min eff. SNR dB</span></span>
                     <input id="aug-setting-mask-min-effective-snr-db" type="number" step="0.5" placeholder="optional" data-disabled-by="aug-setting-mask-filter-enabled" style="padding: 0.42rem 0.5rem; font-size: 0.85rem;">
                   </label>
-                  <label class="setting-field">
+                  <label class="setting-field" data-mask-mode="legacy">
                     <span class="setting-head"><span class="tip" data-tip="How many base-transient mel bands to compare against the overlay.">bands</span></span>
                     <input id="aug-setting-mask-band-count" type="number" step="1" min="1" data-disabled-by="aug-setting-mask-filter-enabled" style="padding: 0.42rem 0.5rem; font-size: 0.85rem;">
                   </label>
@@ -7552,6 +7613,7 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
       <select id="aug-tag-filter"><option value="">all</option></select>
       <label for="mask-metric">mask</label>
       <select id="mask-metric">
+        <option value="mask_band_margin_db">band margin dB</option>
         <option value="masking_score_db">mean dB</option>
         <option value="masking_score_p25_db">p25 dB</option>
         <option value="masking_score_min_db">worst-band dB</option>
@@ -11215,6 +11277,19 @@ function recipeDetailRows(recipe) {
     }
     // Mask Filter
     if (s.mask_filter_enabled) {
+        const mode = s.mask_mode || "legacy";
+        rows.push(["mask mode", mode]);
+        if (mode === "matched") {
+            const r = s.mask_margin_db_range || [];
+            const cov = s.mask_band_coverage !== undefined ? Math.round(Number(s.mask_band_coverage) * 100) : 90;
+            rows.push(["band margin dB", `${r[0] ?? "?"} … ${r[1] ?? "?"} (${cov}% of bands)`]);
+            if (s.mask_active_range_db !== undefined) rows.push(["active range dB", String(s.mask_active_range_db)]);
+            rows.push(["max boost dB", s.mask_max_boost_db === null || s.mask_max_boost_db === undefined ? "none" : String(s.mask_max_boost_db)]);
+            if (s.mask_candidate_attempts !== undefined) rows.push(["backgrounds compared", String(s.mask_candidate_attempts)]);
+            if (s.mask_min_effective_snr_db !== undefined && s.mask_min_effective_snr_db !== null) rows.push(["min eff. SNR dB", String(s.mask_min_effective_snr_db)]);
+            if (s.mask_top_frames !== undefined) rows.push(["mask top frames", String(s.mask_top_frames)]);
+            return rows;
+        }
         if (s.mask_candidate_attempts !== undefined) rows.push(["mask attempts", String(s.mask_candidate_attempts)]);
         if (s.mask_min_mean_db !== undefined && s.mask_min_mean_db !== null) rows.push(["mask mean dB", String(s.mask_min_mean_db)]);
         if (s.mask_min_p25_db !== undefined && s.mask_min_p25_db !== null) rows.push(["mask p25 dB", String(s.mask_min_p25_db)]);
@@ -11239,6 +11314,9 @@ function setInputValue(id, value) {
 
 function populateAugmentationSettings(settings) {
     if (!settings) return;
+    // Panel state saved before a knob existed has no value for it: show the
+    // project default instead of an empty field.
+    settings = { ...AUG_DEFAULTS, ...settings };
     setInputValue("aug-setting-enabled", settings.enabled);
     setInputValue("aug-setting-seed", settings.seed);
     setInputValue("aug-setting-samples-per-source", settings.samples_per_source);
@@ -11253,6 +11331,12 @@ function populateAugmentationSettings(settings) {
     setInputValue("aug-setting-transient-window-ms", settings.transient_window_ms);
     setInputValue("aug-setting-mix-map-enabled", settings.mix_map_enabled);
     setInputValue("aug-setting-mask-filter-enabled", settings.mask_filter_enabled);
+    setInputValue("aug-setting-mask-mode", settings.mask_mode);
+    setInputValue("aug-setting-mask-margin-min", (settings.mask_margin_db_range || [])[0]);
+    setInputValue("aug-setting-mask-margin-max", (settings.mask_margin_db_range || [])[1]);
+    setInputValue("aug-setting-mask-band-coverage", settings.mask_band_coverage);
+    setInputValue("aug-setting-mask-active-range-db", settings.mask_active_range_db);
+    setInputValue("aug-setting-mask-max-boost-db", settings.mask_max_boost_db);
     setInputValue("aug-setting-mask-candidate-attempts", settings.mask_candidate_attempts);
     setInputValue("aug-setting-mask-min-mean-db", settings.mask_min_mean_db);
     setInputValue("aug-setting-mask-min-p25-db", settings.mask_min_p25_db);
@@ -11311,6 +11395,16 @@ function updateAugmentationSettingState() {
         const enabled = globalEnabled && (!toggle || toggle.checked || toggle.id === "aug-setting-enabled");
         group.classList.toggle("disabled", !enabled);
     });
+    const maskOn = globalEnabled && inputChecked("aug-setting-overlay-enabled") && inputChecked("aug-setting-mask-filter-enabled");
+    const maskMode = inputValue("aug-setting-mask-mode", "matched");
+    document.querySelectorAll("[data-mask-mode]").forEach(field => {
+        field.style.display = field.dataset.maskMode === maskMode ? "" : "none";
+    });
+    // Matched mode sets the background level itself; the SNR range is unused.
+    ["aug-setting-snr-min", "aug-setting-snr-max"].forEach(id => {
+        const el = document.getElementById(id);
+        if (el && maskOn && maskMode === "matched") el.disabled = true;
+    });
     updateTopFramesHint();
 }
 
@@ -11330,6 +11424,12 @@ function inputOptionalNumber(id) {
     return Number.isFinite(n) ? n : null;
 }
 
+function inputValue(id, fallback = "") {
+    const el = document.getElementById(id);
+    const value = el ? el.value : "";
+    return (value === "" || value === undefined || value === null) ? fallback : value;
+}
+
 function inputChecked(id) {
     const el = document.getElementById(id);
     return !!(el && el.checked);
@@ -11343,6 +11443,7 @@ function augDefault(key, fallback) {
 function collectAugmentationSettings() {
     const semitones = augDefault("semitones_range", [-2, 2]);
     const snr = augDefault("snr_db_range", [0, 20]);
+    const marginRange = augDefault("mask_margin_db_range", [0, 12]);
     return {
         enabled: inputChecked("aug-setting-enabled"),
         seed: inputNumber("aug-setting-seed", augDefault("seed", 42)),
@@ -11362,6 +11463,14 @@ function collectAugmentationSettings() {
         mix_map_enabled: inputChecked("aug-setting-mix-map-enabled"),
         transient_window_ms: inputNumber("aug-setting-transient-window-ms", augDefault("transient_window_ms", 100)),
         mask_filter_enabled: inputChecked("aug-setting-mask-filter-enabled"),
+        mask_mode: inputValue("aug-setting-mask-mode", augDefault("mask_mode", "matched")),
+        mask_margin_db_range: [
+            inputNumber("aug-setting-mask-margin-min", marginRange[0]),
+            inputNumber("aug-setting-mask-margin-max", marginRange[1]),
+        ],
+        mask_band_coverage: inputNumber("aug-setting-mask-band-coverage", augDefault("mask_band_coverage", 0.9)),
+        mask_active_range_db: inputNumber("aug-setting-mask-active-range-db", augDefault("mask_active_range_db", 30)),
+        mask_max_boost_db: inputOptionalNumber("aug-setting-mask-max-boost-db"),
         mask_candidate_attempts: inputNumber("aug-setting-mask-candidate-attempts", augDefault("mask_candidate_attempts", 8)),
         mask_min_mean_db: inputOptionalNumber("aug-setting-mask-min-mean-db"),
         mask_min_p25_db: inputOptionalNumber("aug-setting-mask-min-p25-db"),
@@ -18512,7 +18621,7 @@ if (libraryTestsetBuild) libraryTestsetBuild.addEventListener("click", buildFroz
 loadLibraryTestConfig();
 // "Save as project defaults" button is gone — panel state autosaves on every
 // edit (debounced) and each Add recipe takes a fresh snapshot of these knobs.
-document.querySelectorAll(".augment-settings-panel input").forEach(input => {
+document.querySelectorAll(".augment-settings-panel input, .augment-settings-panel select").forEach(input => {
     input.addEventListener("input", () => {
         markAugmentationSettingsDirty();
         updateAugmentationSettingState();

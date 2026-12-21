@@ -1614,6 +1614,32 @@ class AugmentationCfg(BaseModel):
     generate_negative_overlay: bool = True
     negative_overlay_base_labels: list[str] = Field(default_factory=list)
     mask_filter_enabled: bool = True
+    # How the smart mask picks and levels the background for a target clip.
+    #   "matched" — measure the margin across ALL of the target transient's
+    #     mel bands, draw a target margin from `mask_margin_db_range`, set the
+    #     background gain so that `mask_band_coverage` of the bands sit exactly
+    #     that far above it, and keep the best-suited of
+    #     `mask_candidate_attempts` backgrounds (the one that covers the
+    #     target's bands most evenly). Difficulty is controlled directly, so no
+    #     mix is rejected and no mix buries the target by accident.
+    #   "legacy" — draw a broadband SNR from `snr_db_range`, then accept or
+    #     reject with the top-`mask_band_count` gates below. Kept so older
+    #     recipes regenerate the same way and for comparison runs.
+    mask_mode: Literal["matched", "legacy"] = "matched"
+    # Margin (dB) the covered share of the target's bands keeps above the
+    # background. 0 = those bands sit level with the background.
+    mask_margin_db_range: tuple[float, float] = (0.0, 12.0)
+    # Share of the target's active bands that must keep the drawn margin
+    # (0.9 = the 10th-percentile band margin is what gets controlled).
+    mask_band_coverage: float = Field(default=0.9, gt=0.0, le=1.0)
+    # A mel band belongs to the target transient when it is within this many
+    # dB of the transient's strongest band (and rises above the clip's own
+    # pre-onset level, when there is one).
+    mask_active_range_db: float = Field(default=30.0, gt=0.0)
+    # Never amplify a background crop by more than this. A crop that would
+    # need more is (nearly) silent where the target is, and boosting it only
+    # amplifies its noise floor. None = no limit.
+    mask_max_boost_db: float | None = 30.0
     mask_candidate_attempts: int = 8
     mask_min_mean_db: float = 6.0
     mask_min_p25_db: float = 3.0
