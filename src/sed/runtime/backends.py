@@ -91,10 +91,9 @@ def load_openvino_model(core, model_path: Path, cfg: Config, *, batch_size: int 
 def openvino_cpu_config(cfg: Config | None = None, **extra: str) -> dict[str, str]:
     """CPU plugin settings every OpenVINO compile in sed should use.
 
-    Pins the inference precision (``[inference] openvino_precision``, default
-    f32): left alone, the plugin runs FP32/FP16 models in bfloat16 on CPUs that
-    support it, which changes the scores between machines and between the
-    trained model and the deployed one.
+    By default, request FP32 kernels to avoid the CPU plugin automatically
+    choosing reduced precision on supported hardware. The hint does not
+    restore precision lost when model weights were exported as FP16 or INT8.
     """
     precision = "f32"
     if cfg is not None:

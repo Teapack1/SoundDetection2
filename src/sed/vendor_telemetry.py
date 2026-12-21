@@ -42,7 +42,13 @@ def disable() -> bool:
             ConsentCheckResult,
             OptInChecker,
         )
-    except Exception:  # noqa: BLE001 — not installed, or an API we do not know
+    except ImportError as exc:
+        if exc.name != "openvino_telemetry":
+            log.warning("Could not disable OpenVINO/NNCF telemetry: %s", exc)
+        return False
+
+    if not callable(getattr(OptInChecker, "check", None)):
+        log.warning("Could not disable OpenVINO/NNCF telemetry: consent check is missing")
         return False
 
     def _declined(self, enable_opt_in_dialog, disable_in_ci=False):  # noqa: ANN001

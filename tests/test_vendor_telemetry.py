@@ -44,3 +44,41 @@ def test_env_switch_leaves_vendor_behaviour_alone():
         [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True,
     ).stdout.strip()
     assert out == "False check"
+
+
+def test_disable_revokes_an_existing_vendor_instance():
+    code = """
+from openvino_telemetry.main import Telemetry
+from openvino_telemetry.utils.opt_in_checker import ConsentCheckResult, OptInChecker
+
+# Instantiate without reading or writing user consent, then simulate consent
+# that was granted before sed loaded. No event has been submitted.
+OptInChecker.check = lambda *args, **kwargs: ConsentCheckResult.DECLINED
+telemetry = Telemetry("test", "1", "test", backend="ga4")
+telemetry.consent = True
+
+import sed
+assert not telemetry.consent
+"""
+    env = dict(os.environ)
+    env.pop("SED_ALLOW_VENDOR_TELEMETRY", None)
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)
+
+
+def test_nncf_runtime_telemetry_shares_the_opt_out():
+    pytest.importorskip("nncf")
+    code = """
+import sed
+from nncf.telemetry.wrapper import NNCFTelemetry
+
+telemetry = NNCFTelemetry()._impl
+assert telemetry.consent is False
+
+def unexpected_send(*args, **kwargs):
+    raise AssertionError("vendor sender must not run")
+telemetry.sender.send = unexpected_send
+telemetry.send_event("quantization", "test", "none")
+"""
+    env = dict(os.environ)
+    env.pop("SED_ALLOW_VENDOR_TELEMETRY", None)
+    subprocess.run([sys.executable, "-c", code], env=env, check=True)
