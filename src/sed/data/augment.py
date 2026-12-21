@@ -101,7 +101,7 @@ class AugmentationDisabled(RuntimeError):
     """
 
 
-_AUG_TUPLE_FIELDS = {"semitones_range", "snr_db_range"}
+_AUG_TUPLE_FIELDS = {"semitones_range", "snr_db_range", "mask_margin_db_range"}
 
 
 def _apply_settings_dict(cfg: Config, settings: dict) -> None:
@@ -251,6 +251,16 @@ def generated_clip_matches_recipe(
     signed with volatile UI fields like rule counts; for those, fall back to
     checking the stored augmentation settings, labels, and source filenames.
     """
+    if (
+        settings.get("mask_mode") == "matched"
+        and settings.get("overlay_enabled", True)
+        and settings.get("mask_filter_enabled", True)
+        and "mask_mix_sample_rate_hz" not in meta
+    ):
+        # Older clips may use the legacy gate or the original matched recipe
+        # that could lose bandwidth because of a rejected candidate.
+        return False
+
     params = meta.get("augmentation_params") if isinstance(meta.get("augmentation_params"), dict) else {}
     expected_sig = recipe_signature(recipe, settings, frozen_test=frozen_test)
     sidecar_sig = str(meta.get("recipe_signature") or params.get("recipe_signature") or "")
@@ -854,6 +864,369 @@ def transient_mel_db(
     return float(np.mean(band_dbs))
 
 
+# ---------------------------------------------------------------------------
+# All-band margin — the measure the "matched" smart mask controls.
+#
+# The legacy score above averages the target's ~10 most *prominent* bands. For
+# a glass clink those sit very high, where most venue backgrounds have little
+# energy, so it reads +6 dB while most of the clink is buried. The all-band
+# margin instead looks at every band the transient occupies and reports the
+# margin that a chosen share of them (default 90%) keeps above the background.
+# Band margins move 1:1 with background gain in dB, so the gain that hits a
+# wanted margin can be solved directly instead of searched for.
+# ---------------------------------------------------------------------------
+
+
+_BAND_BASELINE_RISE_DB = 3.0
+_MIN_ACTIVE_BANDS = 3
+
+
+def _mask_band_centers(n_mels: int) -> np.ndarray:
+    return kaldi_mel_center_freqs(
+        n_mels,
+        float(_active_mel["fmin"]),
+        min(float(_active_mel["fmax"]), float(_active_mel["sample_rate"]) / 2.0),
+    )
+
+
+class _TargetBandProfile:
+    """Per-band level of a clean target transient, computed once per clip."""
+
+    def __init__(
+        self,
+        target: np.ndarray,
+        sr: int,
+        *,
+        transient_window_ms: int,
+        top_frames: int,
+        active_range_db: float,
+        limit_to_input_band: bool = False,
+    ) -> None:
+        target = _mono(target)
+        mel = _mel_magnitude(target, sr)
+        n_frames = mel.shape[1]
+        frame = min(_locate_transient_frame(target, sr), n_frames - 1)
+        window_frames = _frames_for_window(sr, max(1, int(transient_window_ms)))
+        lo = max(0, min(n_frames - 1, frame))
+        hi = max(lo + 1, min(n_frames, lo + window_frames))
+        window = mel[:, lo:hi]
+        k = max(1, min(int(top_frames), hi - lo))
+        # The strongest k frames of each band define its level; the background
+        # is read at exactly those frames.
+        offsets = np.argsort(window, axis=1)[:, -k:]
+        level = np.take_along_axis(window, offsets, axis=1).mean(axis=1)
+        level_db = 10.0 * np.log10(level + 1e-10)
+
+        # Model-rate analysis can resample up, but mel centers outside the
+        # input band cannot count toward coverage.
+        available = np.ones_like(level_db, dtype=bool)
+        if limit_to_input_band:
+            available = _mask_band_centers(len(level_db)) < sr / 2.0
+        peak_db = level_db[available].max(initial=-np.inf)
+        active = available & (level_db >= peak_db - float(active_range_db))
+        base_lo = max(0, lo - window_frames)
+        if lo > base_lo:
+            baseline_db = 10.0 * np.log10(np.median(mel[:, base_lo:lo], axis=1) + 1e-10)
+            rising = active & (level_db - baseline_db >= _BAND_BASELINE_RISE_DB)
+            # Keep the baseline condition only when it leaves a real footprint;
+            # an onset at the very start of a clip has no usable baseline.
+            if int(rising.sum()) >= _MIN_ACTIVE_BANDS:
+                active = rising
+
+        self.sr = int(sr)
+        self.n_frames = n_frames
+        self.frame = int(frame)
+        self.lo = int(lo)
+        self.hi = int(hi)
+        self.offsets = offsets
+        self.level_db = level_db
+        self.active = np.flatnonzero(active).astype(np.int64)
+
+    def background_db(self, background: np.ndarray) -> np.ndarray:
+        """Background level per active band at the target's own frames."""
+        bg_mel = _mel_magnitude(_mono(background), self.sr)
+        hi = min(self.hi, bg_mel.shape[1])
+        if hi <= self.lo:
+            return np.full(len(self.active), -100.0)
+        window = bg_mel[:, self.lo:hi]
+        offsets = np.clip(self.offsets, 0, window.shape[1] - 1)
+        level = np.take_along_axis(window, offsets, axis=1).mean(axis=1)
+        return (10.0 * np.log10(level + 1e-10))[self.active]
+
+
+def _band_margin_stats(margins: np.ndarray, coverage: float) -> dict[str, float]:
+    margins = np.asarray(margins, dtype=np.float64)
+    q = 100.0 * (1.0 - min(1.0, max(0.01, float(coverage))))
+    covered = float(np.percentile(margins, q))
+    median = float(np.median(margins))
+    return {
+        "mask_band_margin_db": covered,
+        "mask_band_margin_median_db": median,
+        "mask_band_margin_spread_db": median - covered,
+        "mask_band_clear_fraction": float(np.mean(margins > 0.0)),
+    }
+
+
+def band_margin_details(
+    target: np.ndarray,
+    background: np.ndarray,
+    sr: int,
+    *,
+    transient_window_ms: int = 100,
+    top_frames: int = 5,
+    coverage: float = 0.9,
+    active_range_db: float = 30.0,
+    profile: _TargetBandProfile | None = None,
+    limit_to_input_band: bool = False,
+) -> dict[str, object]:
+    """Margin of the target transient over the background across all its bands.
+
+    ``mask_band_margin_db`` is the margin that ``coverage`` of the target's
+    active bands keep (the 10th-percentile band margin at 0.9).
+    ``mask_band_margin_spread_db`` is how much clearer the median band is than
+    that: a small spread means the background covers the target's bands
+    evenly, a large one means it only touches a few of them.
+    """
+    if profile is None:
+        profile = _TargetBandProfile(
+            target,
+            sr,
+            transient_window_ms=transient_window_ms,
+            top_frames=top_frames,
+            active_range_db=active_range_db,
+            limit_to_input_band=limit_to_input_band,
+        )
+    target_db = profile.level_db[profile.active]
+    margins = target_db - profile.background_db(background)
+    centers = _mask_band_centers(len(profile.level_db))
+    buried = [int(b) for b, m in zip(profile.active, margins) if m <= 0.0]
+    return {
+        **_band_margin_stats(margins, coverage),
+        "mask_band_coverage": float(coverage),
+        "mask_active_band_count": int(len(profile.active)),
+        "mask_active_bands": [int(b) for b in profile.active],
+        "mask_active_band_hz_range": [
+            float(centers[int(profile.active.min())]),
+            float(centers[int(profile.active.max())]),
+        ],
+        "mask_active_band_margins_db": [float(m) for m in margins],
+        "mask_buried_bands": buried,
+    }
+
+
+def match_background(
+    target: np.ndarray,
+    backgrounds: list[np.ndarray],
+    sr: int,
+    *,
+    margin_db: float,
+    coverage: float = 0.9,
+    transient_window_ms: int = 100,
+    top_frames: int = 5,
+    active_range_db: float = 30.0,
+    max_boost_db: float | None = 30.0,
+    limit_to_input_band: bool = False,
+) -> tuple[int | None, list[dict[str, float | bool | None]]]:
+    """Pick the background best suited to ``target`` and the gain to use.
+
+    For every candidate the gain (dB, applied to the raw crop) is solved so
+    that ``coverage`` of the target's bands sit exactly ``margin_db`` above
+    the background. Candidates that would need more than ``max_boost_db`` of
+    boost are unusable: they are (nearly) silent where the target is. Of the
+    rest, the one with the smallest band-margin spread wins — it overlaps the
+    target's own bands most evenly, so the drawn margin describes the whole
+    transient instead of a handful of bands.
+
+    Returns the chosen index (None when no candidate is usable) and one
+    diagnostic row per candidate.
+    """
+    profile = _TargetBandProfile(
+        target,
+        sr,
+        transient_window_ms=transient_window_ms,
+        top_frames=top_frames,
+        active_range_db=active_range_db,
+        limit_to_input_band=limit_to_input_band,
+    )
+    if not len(profile.active):
+        return None, [
+            {"gain_db": None, "spread_db": None, "usable": False} for _ in backgrounds
+        ]
+    target_db = profile.level_db[profile.active]
+    rows: list[dict[str, float | bool | None]] = []
+    best: int | None = None
+    for i, background in enumerate(backgrounds):
+        bg_db = profile.background_db(background)
+        raw = target_db - bg_db
+        stats = _band_margin_stats(raw, coverage)
+        gain_db = stats["mask_band_margin_db"] - float(margin_db)
+        silent = bool(np.max(bg_db) <= -90.0)
+        usable = not silent and (max_boost_db is None or gain_db <= float(max_boost_db))
+        rows.append({
+            "gain_db": float(gain_db),
+            "spread_db": stats["mask_band_margin_spread_db"],
+            "usable": usable,
+        })
+        if usable and (best is None or rows[i]["spread_db"] < rows[best]["spread_db"]):
+            best = i
+    return best, rows
+
+
+def _mixing_masking_details(
+    cfg: Config,
+    target_component: np.ndarray,
+    mixed: np.ndarray,
+    background_component: np.ndarray,
+    sr: int,
+    *,
+    limit_to_input_band: bool = False,
+) -> dict[str, object]:
+    """Legacy top-band score plus the all-band margin, for any overlay mix.
+
+    Both are written to every sidecar so mixes from either mode can be
+    compared and filtered on the same measure.
+    """
+    aug = cfg.augmentation
+    details = masking_score_details(
+        target_component,
+        mixed,
+        sr,
+        background=background_component,
+        transient_window_ms=aug.transient_window_ms,
+        mask_band_count=aug.mask_band_count,
+        mask_top_frames=aug.mask_top_frames,
+    )
+    details.update(
+        band_margin_details(
+            target_component,
+            background_component,
+            sr,
+            transient_window_ms=aug.transient_window_ms,
+            top_frames=aug.mask_top_frames,
+            coverage=aug.mask_band_coverage,
+            active_range_db=aug.mask_active_range_db,
+            limit_to_input_band=limit_to_input_band,
+        )
+    )
+    # Overwritten with "matched" by `_matched_overlay_mix`; any other mix was
+    # made by the legacy accept/reject loop or with the filter off.
+    details["mask_mode"] = "legacy" if aug.mask_filter_enabled else "off"
+    return details
+
+
+def _matched_overlay_mix(
+    cfg: Config,
+    rng: random.Random,
+    clean_wave: np.ndarray,
+    base_sr: int,
+    draw: Callable[[], tuple[np.ndarray, int, Path] | None],
+) -> dict[str, object] | None:
+    """Smart mask, "matched" mode: pick a background for this target and level it.
+
+    Draws ``mask_candidate_attempts`` background crops, solves for each the
+    gain that puts ``mask_band_coverage`` of the target's bands exactly at a
+    margin drawn from ``mask_margin_db_range``, and mixes the best-suited one
+    (see ``match_background``). Returns None when no drawn background is
+    usable, so the caller can skip this base clip.
+    """
+    aug = cfg.augmentation
+    attempts = max(1, int(aug.mask_candidate_attempts))
+    drawn: list[tuple[np.ndarray, int, Path]] = []
+    for _ in range(attempts):
+        item = draw()
+        if item is None:
+            break
+        drawn.append(item)
+    if not drawn:
+        return None
+
+    pitched, semitones = _draw_pitch(cfg, rng, clean_wave, base_sr)
+    pitched = _mono(pitched)
+    bases: dict[int, np.ndarray] = {}
+    groups: dict[int, list[tuple[np.ndarray, int, Path]]] = {}
+    # Prepare the crops in draw order so ranking cannot affect the RNG.
+    for wave, overlay_sr, path in drawn:
+        pair_sr = min(base_sr, overlay_sr)
+        if pair_sr not in bases:
+            bases[pair_sr] = resample_audio(pitched, base_sr, pair_sr)
+            groups[pair_sr] = []
+        overlay = resample_audio(wave, overlay_sr, pair_sr)
+        crop = _ensure_length(_mono(overlay), len(bases[pair_sr]), rng=rng)
+        groups[pair_sr].append((crop, overlay_sr, path))
+
+    lo, hi = sorted(float(v) for v in aug.mask_margin_db_range)
+    margin_db = float(rng.uniform(lo, hi))
+    candidates = []
+    # Compare spreads only on the same bandwidth. Prefer the widest usable
+    # pair, and still try narrower pairs if the wider ones fail the SNR floor.
+    for pair_sr in sorted(groups, reverse=True):
+        group = groups[pair_sr]
+        _, rows = match_background(
+            bases[pair_sr],
+            [crop for crop, _, _ in group],
+            pair_sr,
+            margin_db=margin_db,
+            coverage=aug.mask_band_coverage,
+            transient_window_ms=aug.transient_window_ms,
+            top_frames=aug.mask_top_frames,
+            active_range_db=aug.mask_active_range_db,
+            max_boost_db=aug.mask_max_boost_db,
+            limit_to_input_band=True,
+        )
+        for i in sorted(
+            (i for i, row in enumerate(rows) if row["usable"]),
+            key=lambda i: float(rows[i]["spread_db"]),
+        ):
+            candidates.append((pair_sr, *group[i], float(rows[i]["gain_db"])))
+
+    floor = aug.mask_min_effective_snr_db
+    for final_sr, crop, overlay_sr, overlay_path, gain_db in candidates:
+        base = bases[final_sr]
+        scaled = (crop * np.float32(10.0 ** (gain_db / 20.0))).astype(np.float32)
+        out, target_component, background_component, mix_params = _mix_with_scaled_noise(
+            base,
+            scaled,
+            0.0,
+            scale_noise_to_snr=False,
+            prevent_clipping=aug.prevent_clipping,
+            transient_window_ms=aug.transient_window_ms,
+            sample_rate=final_sr,
+        )
+        effective = mix_params.get("effective_snr_db")
+        if floor is not None and (effective is None or float(effective) < float(floor)):
+            continue
+        mix_params["snr_reference"] = "band_margin_matched"
+        mix_params["snr_db"] = effective
+        masking = _mixing_masking_details(
+            cfg, target_component, out, background_component, final_sr, limit_to_input_band=True,
+        )
+        masking.update({
+            "mask_mode": "matched",
+            "mask_target_margin_db": margin_db,
+            "mask_gain_db": gain_db,
+            "mask_candidates_drawn": len(drawn),
+            "mask_candidates_usable": len(candidates),
+            "mask_target_sample_rate_hz": base_sr,
+            "mask_overlay_sample_rate_hz": overlay_sr,
+            "mask_mix_sample_rate_hz": final_sr,
+            "mask_analysis_fmax_hz": min(
+                float(_active_mel["fmax"]), int(_active_mel["sample_rate"]) / 2.0, final_sr / 2.0,
+            ),
+        })
+        return {
+            "wave": out,
+            "final_sr": final_sr,
+            "target_component": target_component,
+            "background_component": background_component,
+            "mix_params": mix_params,
+            "masking": masking,
+            "overlay_path": overlay_path,
+            "semitones": float(semitones),
+            "attempts": len(drawn),
+        }
+    return None
+
+
 def render_mix_map(
     target: np.ndarray,
     background: np.ndarray,
@@ -1397,6 +1770,71 @@ def _materialize_target_augmented(
                 >= mask_min_band_db - 6.0
             )
 
+        def build_params(
+            *, overlay_path: Path, snr_db: float | None, semitones: float,
+            mix_params: dict, attempt: int,
+        ) -> dict:
+            overlay_label = overlay_labels.get(overlay_path.resolve(), combo_overlay)
+            return {
+                **mix_params,
+                "base_role": "negative" if target_class == "_negative" else "target",
+                "source": _source_display_name(base_path),
+                "negative_source": _source_display_name(overlay_path),
+                "base_source": _source_display_name(base_path),
+                "overlay_source": _source_display_name(overlay_path),
+                "base_label": combo_base,
+                "overlay_label": combo_overlay,
+                "actual_base_label": base_label,
+                "actual_overlay_label": overlay_label,
+                "combination_description": combo_description,
+                "combination_tags": list(combo_tags),
+                "recipe_id": combo_recipe_id,
+                "target_class": target_class,
+                "mask_min_mean_db": float(mask_min_mean_db),
+                "mask_min_p25_db": float(mask_min_p25_db),
+                "mask_min_band_db": float(mask_min_band_db),
+                "pitch_shift_enabled": bool(cfg.augmentation.pitch_shift_enabled),
+                "semitones": float(semitones),
+                "overlay_enabled": bool(cfg.augmentation.overlay_enabled),
+                "snr_db": None if snr_db is None else float(snr_db),
+                "mask_filter_enabled": bool(cfg.augmentation.mask_filter_enabled),
+                "mask_attempts_used": attempt,
+                "mask_filter_passed": target_class == "_negative",
+                "mask_fallback_used": False,
+            }
+
+        if (
+            target_class != "_negative"
+            and cfg.augmentation.mask_filter_enabled
+            and cfg.augmentation.mask_mode == "matched"
+        ):
+            matched = _matched_overlay_mix(
+                cfg, rng, clean_wave, base_sr,
+                lambda: draw_overlay(overlay_pool, avoid_path=base_path),
+            )
+            if matched is None:
+                log.info(
+                    "augment: skipped %s because no drawn background could be "
+                    "matched (all silent where the target is, or over the boost limit)",
+                    base_path.name,
+                )
+                return None
+            params = build_params(
+                overlay_path=matched["overlay_path"],
+                snr_db=matched["mix_params"].get("snr_db"),
+                semitones=float(matched["semitones"]),
+                mix_params=matched["mix_params"],
+                attempt=int(matched["attempts"]),
+            )
+            params["mask_filter_passed"] = True
+            return {
+                "wave": matched["wave"],
+                "final_sr": matched["final_sr"],
+                "params": params,
+                "source": base_path,
+                "masking": matched["masking"],
+            }
+
         for attempt in range(1, attempts + 1):
             drawn = draw_overlay(overlay_pool, avoid_path=base_path)
             if drawn is None:
@@ -1428,44 +1866,17 @@ def _materialize_target_augmented(
                 transient_window_ms=cfg.augmentation.transient_window_ms,
                 sample_rate=final_sr,
             )
-            overlay_label = overlay_labels.get(overlay_path.resolve(), combo_overlay)
-            params = {
-                **mix_params,
-                "base_role": "negative" if target_class == "_negative" else "target",
-                "source": _source_display_name(base_path),
-                "negative_source": _source_display_name(overlay_path),
-                "base_source": _source_display_name(base_path),
-                "overlay_source": _source_display_name(overlay_path),
-                "base_label": combo_base,
-                "overlay_label": combo_overlay,
-                "actual_base_label": base_label,
-                "actual_overlay_label": overlay_label,
-                "combination_description": combo_description,
-                "combination_tags": list(combo_tags),
-                "recipe_id": combo_recipe_id,
-                "target_class": target_class,
-                "mask_min_mean_db": float(mask_min_mean_db),
-                "mask_min_p25_db": float(mask_min_p25_db),
-                "mask_min_band_db": float(mask_min_band_db),
-                "pitch_shift_enabled": bool(cfg.augmentation.pitch_shift_enabled),
-                "semitones": float(semitones),
-                "overlay_enabled": bool(cfg.augmentation.overlay_enabled),
-                "snr_db": float(snr_db),
-                "mask_filter_enabled": bool(cfg.augmentation.mask_filter_enabled),
-                "mask_attempts_used": attempt,
-                "mask_filter_passed": target_class == "_negative",
-                "mask_fallback_used": False,
-            }
+            params = build_params(
+                overlay_path=overlay_path,
+                snr_db=snr_db,
+                semitones=semitones,
+                mix_params=mix_params,
+                attempt=attempt,
+            )
             masking: dict[str, object] | None = None
             if target_class != "_negative":
-                masking = masking_score_details(
-                    target_component,
-                    out,
-                    final_sr,
-                    background=background_component,
-                    transient_window_ms=cfg.augmentation.transient_window_ms,
-                    mask_band_count=cfg.augmentation.mask_band_count,
-                    mask_top_frames=cfg.augmentation.mask_top_frames,
+                masking = _mixing_masking_details(
+                    cfg, target_component, out, background_component, final_sr,
                 )
             candidate = {
                 "wave": out,
@@ -1777,6 +2188,10 @@ def materialize_library_recipes(
         # signature folds these in so existing clips become "stale" when the
         # recipe's settings change.
         recipe_settings = recipe.get("settings") if isinstance(recipe.get("settings"), dict) else {}
+        if recipe_settings and "mask_mode" not in recipe_settings:
+            # Snapshotted before matched mode existed: regenerate it the way
+            # it was made, with the legacy accept/reject gate.
+            recipe_settings = {**recipe_settings, "mask_mode": "legacy"}
         effective_settings = {**baseline_settings, **(recipe_settings or {})}
         recipe["_settings"] = recipe_settings or {}
         recipe["_effective_settings"] = effective_settings
@@ -2004,6 +2419,67 @@ def materialize_library_recipes(
         def fallback_allowed() -> bool:
             return not has_active_gates
 
+        def build_params(
+            *, overlay_path: Path, snr_db: float | None, semitones: float,
+            mix_params: dict, attempt: int,
+        ) -> dict:
+            overlay_label = overlay_labels.get(overlay_path.resolve(), recipe["overlay"])
+            return {
+                **mix_params,
+                "base_role": "base",
+                "source": _source_display_name(base_path),
+                "negative_source": _source_display_name(overlay_path),
+                "base_source": _source_display_name(base_path),
+                "overlay_source": _source_display_name(overlay_path),
+                "base_label": base_label,
+                "overlay_label": overlay_label,
+                "actual_base_label": base_label,
+                "actual_overlay_label": overlay_label,
+                "combination_description": str(recipe.get("description") or ""),
+                "combination_tags": list(recipe.get("tags") or []),
+                "recipe_id": recipe["recipe_id"],
+                "recipe_signature": recipe["recipe_signature"],
+                "generation_id": generation_id,
+                "mask_min_mean_db": mask_min_mean_db,
+                "mask_min_p25_db": mask_min_p25_db,
+                "mask_min_band_db": mask_min_band_db,
+                "mask_min_effective_snr_db": mask_min_effective_snr_db,
+                "pitch_shift_enabled": bool(cfg.augmentation.pitch_shift_enabled),
+                "semitones": float(semitones),
+                "overlay_enabled": bool(cfg.augmentation.overlay_enabled),
+                "snr_db": None if snr_db is None else float(snr_db),
+                "mask_filter_enabled": bool(cfg.augmentation.mask_filter_enabled),
+                "mask_attempts_used": attempt,
+                "mask_filter_passed": False,
+                "mask_fallback_used": False,
+            }
+
+        if cfg.augmentation.mask_filter_enabled and cfg.augmentation.mask_mode == "matched":
+            def draw_checked() -> tuple[np.ndarray, int, Path] | None:
+                check_cancel()
+                return draw_overlay(overlay_pools, avoid_path=base_path)
+
+            matched = _matched_overlay_mix(cfg, rng, clean_wave, base_sr, draw_checked)
+            if matched is None:
+                return None
+            params = build_params(
+                overlay_path=matched["overlay_path"],
+                snr_db=matched["mix_params"].get("snr_db"),
+                semitones=float(matched["semitones"]),
+                mix_params=matched["mix_params"],
+                attempt=int(matched["attempts"]),
+            )
+            params["mask_filter_passed"] = True
+            return {
+                "wave": matched["wave"],
+                "final_sr": matched["final_sr"],
+                "params": params,
+                "source": base_path,
+                "masking": matched["masking"],
+                "target_component": matched["target_component"],
+                "background_component": matched["background_component"],
+            }
+
         for attempt in range(1, attempts + 1):
             check_cancel()
             drawn = draw_overlay(overlay_pools, avoid_path=base_path)
@@ -2036,44 +2512,15 @@ def materialize_library_recipes(
                 transient_window_ms=cfg.augmentation.transient_window_ms,
                 sample_rate=final_sr,
             )
-            overlay_label = overlay_labels.get(overlay_path.resolve(), recipe["overlay"])
-            params = {
-                **mix_params,
-                "base_role": "base",
-                "source": _source_display_name(base_path),
-                "negative_source": _source_display_name(overlay_path),
-                "base_source": _source_display_name(base_path),
-                "overlay_source": _source_display_name(overlay_path),
-                "base_label": base_label,
-                "overlay_label": overlay_label,
-                "actual_base_label": base_label,
-                "actual_overlay_label": overlay_label,
-                "combination_description": str(recipe.get("description") or ""),
-                "combination_tags": list(recipe.get("tags") or []),
-                "recipe_id": recipe["recipe_id"],
-                "recipe_signature": recipe["recipe_signature"],
-                "generation_id": generation_id,
-                "mask_min_mean_db": mask_min_mean_db,
-                "mask_min_p25_db": mask_min_p25_db,
-                "mask_min_band_db": mask_min_band_db,
-                "mask_min_effective_snr_db": mask_min_effective_snr_db,
-                "pitch_shift_enabled": bool(cfg.augmentation.pitch_shift_enabled),
-                "semitones": float(semitones),
-                "overlay_enabled": bool(cfg.augmentation.overlay_enabled),
-                "snr_db": float(snr_db),
-                "mask_filter_enabled": bool(cfg.augmentation.mask_filter_enabled),
-                "mask_attempts_used": attempt,
-                "mask_filter_passed": False,
-                "mask_fallback_used": False,
-            }
-            masking = masking_score_details(
-                target_component,
-                out,
-                final_sr,
-                background=background_component,
-                transient_window_ms=cfg.augmentation.transient_window_ms,
-                mask_band_count=cfg.augmentation.mask_band_count,
-                mask_top_frames=cfg.augmentation.mask_top_frames,
+            params = build_params(
+                overlay_path=overlay_path,
+                snr_db=snr_db,
+                semitones=semitones,
+                mix_params=mix_params,
+                attempt=attempt,
+            )
+            masking = _mixing_masking_details(
+                cfg, target_component, out, background_component, final_sr,
             )
             candidate = {
                 "wave": out,
@@ -2205,7 +2652,7 @@ def materialize_library_recipes(
                 tags.append(cleaned)
         tmel_db = transient_mel_db(
             wave,
-            sr,
+            final_sr,
             mask_band_count=cfg.augmentation.mask_band_count,
             mask_top_frames=cfg.augmentation.mask_top_frames,
         )
@@ -2519,7 +2966,7 @@ def materialize_augmented(
         base_role: str,
         source: Path,
         negative_path: Path,
-        snr_db: float,
+        snr_db: float | None,
         semitones: float,
         mix_params: dict,
     ) -> dict:
@@ -2531,7 +2978,7 @@ def materialize_augmented(
             "pitch_shift_enabled": bool(cfg.augmentation.pitch_shift_enabled),
             "semitones": float(semitones),
             "overlay_enabled": bool(cfg.augmentation.overlay_enabled),
-            "snr_db": float(snr_db),
+            "snr_db": None if snr_db is None else float(snr_db),
         }
 
     with Progress(
@@ -2665,14 +3112,8 @@ def materialize_augmented(
                     semitones,
                     mix_params,
                 )
-                masking = masking_score_details(
-                    target_component,
-                    out,
-                    final_sr,
-                    background=background_component,
-                    transient_window_ms=cfg.augmentation.transient_window_ms,
-                    mask_band_count=cfg.augmentation.mask_band_count,
-                    mask_top_frames=cfg.augmentation.mask_top_frames,
+                masking = _mixing_masking_details(
+                    cfg, target_component, out, background_component, final_sr,
                 )
                 return {
                     "wave": out,
@@ -2694,6 +3135,39 @@ def materialize_augmented(
                     if cfg.augmentation.mask_filter_enabled
                     else 1
                 )
+                if cfg.augmentation.mask_filter_enabled and cfg.augmentation.mask_mode == "matched":
+                    # The per-class SNR floor is a legacy-mode knob: matched
+                    # mode sets the level from the band margin instead.
+                    matched = _matched_overlay_mix(
+                        cfg, rng, clean_wave, base_sr, lambda: draw_negative(pool),
+                    )
+                    if matched is None:
+                        log.info(
+                            "augment: skipped %s because no drawn background could be matched",
+                            source_path.name,
+                        )
+                        return None
+                    params = overlay_params(
+                        "positive",
+                        source_path,
+                        matched["overlay_path"],
+                        matched["mix_params"].get("snr_db"),
+                        float(matched["semitones"]),
+                        matched["mix_params"],
+                    )
+                    params.update({
+                        "mask_filter_enabled": True,
+                        "mask_attempts_used": int(matched["attempts"]),
+                        "mask_filter_passed": True,
+                        "mask_fallback_used": False,
+                    })
+                    return {
+                        "wave": matched["wave"],
+                        "final_sr": matched["final_sr"],
+                        "params": params,
+                        "source": source_path,
+                        "masking": matched["masking"],
+                    }
                 best: dict[str, object] | None = None
                 for attempt in range(1, attempts + 1):
                     candidate = build_candidate(clean_wave, base_sr, source_path, pool, min_snr_db)
