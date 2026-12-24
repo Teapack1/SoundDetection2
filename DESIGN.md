@@ -53,6 +53,10 @@ output. The edge needs no PyTorch.
 - Model window ~0.4 s. Training crops long clips so the onset sits
   `min(preroll, 30 % of window)` into the window — the geometry the onset-gated
   runtime scores.
+- Tests run no onset detection (decided 2026-12-24). A test clip longer than the
+  window is cut around the moment stored with it. Without a stored moment it is
+  scored in windows from end to end, 50 ms apart, and the strongest one counts.
+  Thresholds and calibration apply to tests as defined.
 - Three independent stages: basis (mel or linear STFT), compression (`log`,
   `db`, `none`, `pcen`), normalization (`none`, z-score, min-max; global or per
   band; fixed by a checkpoint contract or fitted on the training split).

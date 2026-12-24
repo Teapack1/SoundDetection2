@@ -126,3 +126,54 @@ def test_unfit_confirmed_span_keeps_baseline_crop(tmp_path):
 def test_negative_jitter_is_invalid():
     with pytest.raises(ValueError, match="crop_jitter_ms"):
         Config.model_validate({"training": {"crop_jitter_ms": -1}})
+
+
+def _no_onset_search(monkeypatch):
+    def fail(*_args, **_kwargs):
+        raise AssertionError("a test looked for an onset")
+
+    monkeypatch.setattr("sed.data.augment._locate_transient_frame", fail)
+
+
+def _test_dataset(rows, tmp_path):
+    cfg = Config.model_validate({"dataset": {"target_classes": ["_negative", "glass"]}})
+    cfg.model.sample_rate = SR
+    cfg.features.window_seconds = 0.4
+    cfg.onset.preroll_ms = 120
+    return cfg, SedDataset(tmp_path / "rows.csv", ["_negative", "glass"], cfg, rows=rows, scan=True)
+
+
+@pytest.mark.parametrize("source_sr", [SR, 48000])
+def test_a_test_clip_without_a_recorded_onset_is_scored_end_to_end(tmp_path, monkeypatch, source_sr):
+    _no_onset_search(monkeypatch)
+    p = tmp_path / "ambient.wav"
+    sf.write(p, np.linspace(-0.2, 0.2, source_sr, dtype=np.float32), source_sr, subtype="FLOAT")
+    p.with_suffix(".json").write_text(json.dumps({"onset_offset_s": None}))
+    _cfg, ds = _test_dataset([{"path": str(p), "class_name": "_negative"}], tmp_path)
+
+    assert ds.window_rows == [0] * len(ds)
+    offsets = [ds._load(str(p), start)[1] for _row, start in ds._windows]
+    np.testing.assert_allclose(offsets, np.arange(0, 0.601, 0.05), atol=1e-3)
+    assert ds[len(ds) - 1][0].shape == ds[0][0].shape
+
+
+def test_marked_and_short_test_clips_keep_their_one_window(tmp_path, monkeypatch):
+    _no_onset_search(monkeypatch)
+    marked, samples = _clip(tmp_path, {"onset_offset_s": 0.5})
+    short = tmp_path / "short.wav"
+    sf.write(short, np.zeros(round(0.4 * SR), dtype=np.float32), SR)
+    rows = [{"path": str(p), "class_name": "glass"} for p in (marked, short)]
+    _cfg, ds = _test_dataset(rows, tmp_path)
+
+    assert ds.window_rows == [0, 1]
+    wave, offset = ds._load(str(marked), ds._windows[0][1])
+    assert offset == 0.38
+    np.testing.assert_array_equal(wave, samples[round(0.38 * SR):round(0.78 * SR)])
+
+
+def test_the_strongest_window_speaks_for_its_clip():
+    from sed.train.eval import strongest_windows
+
+    cfg = Config.model_validate({"dataset": {"target_classes": ["_negative", "glass"]}})
+    probs = np.array([[0.9, 0.1], [0.3, 0.7], [0.8, 0.2], [0.6, 0.4]])
+    assert strongest_windows(probs, [0, 0, 0, 1], ["_negative", "glass"], cfg) == [1, 3]

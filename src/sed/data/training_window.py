@@ -15,6 +15,9 @@ the same baseline framing through :func:`load_training_window`:
    variants), then the spectral-flux locator. Training alone may request
    jitter within the available recording.
 
+Tests never run the locator. A longer clip with no recorded onset is scored in
+overlapping windows from end to end instead (:func:`scan_starts`).
+
 Torch-free: the stats fit runs on page-load paths.
 """
 
@@ -32,6 +35,10 @@ from sed.audio.resample import resample_audio
 from sed.data.library import _coerce_float_map, coerce_channel_list
 
 _UNSET = object()
+
+# Step between the windows of a test clip that records no onset. Fixed, so a
+# project's live `hop_ms` cannot change a test result.
+SCAN_HOP_S = 0.05
 
 
 def read_sidecar(path: str | Path) -> dict[str, Any]:
@@ -154,6 +161,30 @@ def load_training_window(
                 start = random.randint(lo, hi)
         wave = wave[start:start + target_n]
     return _ensure_length(wave, target_n), start / float(sample_rate)
+
+
+def scan_starts(
+    path: str | Path,
+    sample_rate: int,
+    window_seconds: float,
+    meta: dict[str, Any],
+) -> list[int]:
+    """Window starts that cover a whole clip, or ``[]`` when one window is enough.
+
+    One window is enough when the clip fits into it or records where its sound
+    is. Starts are samples at the model rate, and the last window ends with the
+    clip.
+    """
+    from sed.audio.features import window_sample_count
+
+    if recorded_onset_s(meta) is not None:
+        return []
+    info = sf.info(str(path))
+    length = int(info.frames * int(sample_rate) / int(info.samplerate))
+    last = length - window_sample_count(int(sample_rate), float(window_seconds))
+    if last <= 0:
+        return []
+    return [*range(0, last, max(1, round(SCAN_HOP_S * int(sample_rate)))), last]
 
 
 def _onset_sample(

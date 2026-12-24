@@ -103,6 +103,35 @@ def _report_evaluation_progress(
         log.debug("evaluation progress callback failed", exc_info=True)
 
 
+def strongest_windows(
+    probs: np.ndarray,
+    window_rows: list[int],
+    classes: list[str],
+    cfg: Config,
+) -> list[int]:
+    """For each clip, the index of the window where a target class scored highest.
+
+    Clips scored in one window keep it. For the others, taking the strongest
+    window matches a live app that classifies every window: a background clip
+    that fires anywhere counts as a false alarm.
+    """
+    roles = cfg.class_roles(list(classes))
+    targets = [i for i, name in enumerate(classes) if roles.get(name) == "target"]
+    strength = probs[:, targets].max(axis=1) if targets else probs.max(axis=1)
+    best: dict[int, int] = {}
+    for window, row in enumerate(window_rows):
+        if row not in best or strength[window] > strength[best[row]]:
+            best[row] = window
+    scanned = len({row for row, after in zip(window_rows, window_rows[1:]) if row == after})
+    if scanned:
+        log.info(
+            "%d of %d clip(s) are longer than the window and record no onset; each was "
+            "scored in overlapping windows and its strongest window counts",
+            scanned, len(best),
+        )
+    return [best[row] for row in sorted(best)]
+
+
 def _collect_predictions(
     cfg: Config,
     project_id: str,
@@ -136,7 +165,8 @@ def _collect_predictions(
         )
     lit.eval()
 
-    ds = SedDataset(dataset_dir / csv_name, classes, cfg, layout=ProjectLayout(project_id))
+    ds = SedDataset(dataset_dir / csv_name, classes, cfg, layout=ProjectLayout(project_id), scan=True)
+    window_rows = ds.window_rows
     loader = DataLoader(
         ds,
         batch_size=cfg.training.batch_size,
@@ -146,7 +176,7 @@ def _collect_predictions(
 
     probs_chunks: list[np.ndarray] = []
     targets_chunks: list[np.ndarray] = []
-    total = len(ds)
+    total = len(ds.rows)
     if progress is not None:
         first = ds.rows[0] if ds.rows else {}
         _report_evaluation_progress(
@@ -158,11 +188,11 @@ def _collect_predictions(
             current_path=str(first.get("path") or ""),
             current_class=str(first.get("class_name") or ""),
         )
-    completed = 0
+    completed = windows = 0
     with torch.no_grad():
         for x, y in loader:
             if progress is not None:
-                current = ds.rows[completed] if completed < total else {}
+                current = ds.rows[window_rows[windows]]
                 _report_evaluation_progress(
                     progress,
                     phase=progress_phase,
@@ -175,9 +205,11 @@ def _collect_predictions(
             logits = lit(x)
             probs_chunks.append(logits_to_probabilities(logits, cfg).cpu().numpy())
             targets_chunks.append(y.cpu().numpy())
-            completed = min(total, completed + int(y.shape[0]))
+            windows += int(y.shape[0])
+            # Clips whose last window has been scored.
+            completed = total if windows >= len(window_rows) else window_rows[windows]
             if progress is not None:
-                last = ds.rows[completed - 1] if completed else {}
+                last = ds.rows[window_rows[windows - 1]]
                 _report_evaluation_progress(
                     progress,
                     phase=progress_phase,
@@ -189,12 +221,10 @@ def _collect_predictions(
                 )
     if not probs_chunks:
         return np.zeros((0, len(classes))), np.zeros((0, len(classes))), classes, []
-    return (
-        np.concatenate(probs_chunks, axis=0),
-        targets_to_one_hot_np(np.concatenate(targets_chunks, axis=0), len(classes)),
-        classes,
-        list(ds.rows),
-    )
+    probs = np.concatenate(probs_chunks, axis=0)
+    targets = targets_to_one_hot_np(np.concatenate(targets_chunks, axis=0), len(classes))
+    keep = strongest_windows(probs, window_rows, classes, cfg)
+    return probs[keep], targets[keep], classes, list(ds.rows)
 
 
 def _collect_predictions_openvino(
@@ -221,7 +251,7 @@ def _collect_predictions_openvino(
     )
     req = compiled.create_infer_request()
 
-    ds = SedDataset(dataset_dir / "test.csv", classes, cfg, layout=ProjectLayout(project_id))
+    ds = SedDataset(dataset_dir / "test.csv", classes, cfg, layout=ProjectLayout(project_id), scan=True)
     loader = DataLoader(
         ds,
         batch_size=1,
@@ -242,12 +272,10 @@ def _collect_predictions_openvino(
         targets_chunks.append(y.cpu().numpy())
     if not probs_chunks:
         return np.zeros((0, len(classes))), np.zeros((0, len(classes))), classes, []
-    return (
-        np.concatenate(probs_chunks, axis=0),
-        targets_to_one_hot_np(np.concatenate(targets_chunks, axis=0), len(classes)),
-        classes,
-        list(ds.rows),
-    )
+    probs = np.concatenate(probs_chunks, axis=0)
+    targets = targets_to_one_hot_np(np.concatenate(targets_chunks, axis=0), len(classes))
+    keep = strongest_windows(probs, ds.window_rows, classes, cfg)
+    return probs[keep], targets[keep], classes, list(ds.rows)
 
 
 

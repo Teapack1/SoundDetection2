@@ -850,6 +850,7 @@ def test_collect_predictions_reports_batch_sample_and_class_progress(monkeypatch
                 {"path": "/audio/first.wav", "class_name": "_negative"},
                 {"path": "/audio/second.wav", "class_name": "cheers"},
             ]
+            self.window_rows = [0, 1]
 
         def __len__(self):
             return len(self.rows)

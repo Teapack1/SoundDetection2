@@ -37,7 +37,13 @@ from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 from sed.audio.features import build_feature_extractor, window_sample_count
 from sed.config import Config, ProjectLayout
-from sed.data.training_window import confirmed_intervals, load_training_window, read_sidecar
+from sed.data.training_window import (
+    confirmed_intervals,
+    load_clip_wave,
+    load_training_window,
+    read_sidecar,
+    scan_starts,
+)
 from sed.train.objective import is_single_label_loss
 
 log = logging.getLogger(__name__)
@@ -278,7 +284,11 @@ class SedDataset(Dataset):
         single_label: bool | None = None,
         train: bool = False,
         rows: list[dict] | None = None,
+        scan: bool = False,
     ):
+        """``scan`` is for tests: no onset detection. A clip longer than the window
+        with no recorded onset yields every window from end to end, so items are
+        windows and ``window_rows`` maps each one to its row."""
         self.csv_path = Path(csv_path)
         self.cfg = cfg
         self.classes = classes
@@ -330,6 +340,21 @@ class SedDataset(Dataset):
             self.rows = [row for row in self.rows if self._has_frame_target(row)]
         self.skipped_audio_rows = self._filter_readable_audio_rows()
 
+        # One item per window: (row index, start sample or None for the one
+        # window that `load_training_window` frames).
+        self._windows: list[tuple[int, int | None]] | None = None
+        # Neighbouring windows share a clip, so the last one read is kept.
+        self._scan_wave: tuple[str, np.ndarray] | None = None
+        if scan:
+            self._windows = [
+                (idx, start)
+                for idx, row in enumerate(self.rows)
+                for start in (scan_starts(
+                    row["path"], int(cfg.model.sample_rate),
+                    float(cfg.features.window_seconds), self._meta(row["path"]),
+                ) or [None])
+            ]
+
         # One feature definition drives the whole pipeline: mel+efficientat uses
         # the verified MelExtractor; linear/PCEN use FeatureExtractor.
         self.mel = build_feature_extractor(cfg)
@@ -353,7 +378,14 @@ class SedDataset(Dataset):
                    for interval in self._intervals(row["path"]))
 
     def __len__(self) -> int:
-        return len(self.rows)
+        return len(self.rows) if self._windows is None else len(self._windows)
+
+    @property
+    def window_rows(self) -> list[int]:
+        """The row index each item belongs to."""
+        if self._windows is None:
+            return list(range(len(self.rows)))
+        return [idx for idx, _start in self._windows]
 
     def _row_location(self, row: dict[str, str]) -> str:
         line = row.get("__csv_line") or "?"
@@ -388,7 +420,7 @@ class SedDataset(Dataset):
             )
         return skipped
 
-    def _load(self, path: str) -> tuple[np.ndarray, float]:
+    def _load(self, path: str, start: int | None = None) -> tuple[np.ndarray, float]:
         """Return the window-fitted wave plus the crop offset in seconds.
 
         One shared definition (``sed.data.training_window``): the triggering
@@ -396,7 +428,16 @@ class SedDataset(Dataset):
         ``cfg.window_lead_in_s()`` into the window — the geometry the
         onset-gated runtime scores. Interval annotations are in original-clip
         time, so the frame-target mapping shifts them by the crop offset.
+
+        ``start`` asks for the window at that sample instead (see ``scan``).
         """
+        if start is not None:
+            sample_rate = int(self.cfg.model.sample_rate)
+            if self._scan_wave is None or self._scan_wave[0] != path:
+                self._scan_wave = (path, load_clip_wave(path, sample_rate, self._meta(path)))
+            wave = self._scan_wave[1]
+            start = max(0, min(start, len(wave) - self.target_n))
+            return wave[start:start + self.target_n], start / float(sample_rate)
         return load_training_window(
             path,
             int(self.cfg.model.sample_rate),
@@ -408,8 +449,11 @@ class SedDataset(Dataset):
         )
 
     def __getitem__(self, idx: int):
+        start = None
+        if self._windows is not None:
+            idx, start = self._windows[idx]
         row = self.rows[idx]
-        wave, crop_offset_s = self._load(row["path"])
+        wave, crop_offset_s = self._load(row["path"], start)
         spec = self.mel(wave)
         if isinstance(spec, torch.Tensor):
             spec = spec.numpy()
