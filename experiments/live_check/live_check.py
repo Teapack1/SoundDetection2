@@ -347,15 +347,19 @@ def test_files(path: Path, targets: set[str]) -> list[tuple[str, str]]:
 
 def run(player: Player, bed, clips, impacts, *, levels, gaps, thresholds, seed) -> dict:
     rate = player.config("continuous").audio.record_sample_rate
-    streams = {"background": (bed, None)}
+    # Built one at a time: half an hour of audio takes about 350 MB.
+    streams = {"background": lambda: (bed, None)}
     if impacts:
-        streams["impacts"] = place_clips(bed, impacts, rate, 0, np.random.default_rng(seed))
+        streams["impacts"] = lambda: place_clips(bed, impacts, rate, 0, np.random.default_rng(seed))
     for level in sorted(levels, reverse=True):
-        streams[f"clinks {level:+g} dB"] = place_clips(bed, clips, rate, level, np.random.default_rng(seed))
+        streams[f"clinks {level:+g} dB"] = lambda level=level: place_clips(
+            bed, clips, rate, level, np.random.default_rng(seed))
     for gap in gaps:
-        streams[f"pairs {gap:g} ms"] = place_pairs(bed, clips, rate, gap, np.random.default_rng(seed))
+        streams[f"pairs {gap:g} ms"] = lambda gap=gap: place_pairs(
+            bed, clips, rate, gap, np.random.default_rng(seed))
     results: dict = {}
-    for name, (audio, events) in streams.items():
+    for name, build in streams.items():
+        audio, events = build()
         if events is not None and not events:
             logging.warning("%s: no clip fits, left out", name)
             continue
