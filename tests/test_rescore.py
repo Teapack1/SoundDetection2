@@ -63,7 +63,7 @@ def test_rescore_matches_the_evaluator_at_the_same_operating_point(tmp_path):
         probs, targets, CLASSES, cm, thresholds=thresholds, threshold=0.9,
         margin_to_second_best=0.08,
     )
-    got = rescore.rescore(run_dir, key, rescore.Decision(confidence=0.90))
+    got = rescore.rescore(run_dir, key, rescore.Decision(mode="shared", confidence=0.90))
 
     for metric in ("f1_macro_targets", "recall_macro_targets", "precision_macro_targets",
                    "false_per_1000_negatives", "accuracy", "ap_macro_targets"):
@@ -73,8 +73,8 @@ def test_rescore_matches_the_evaluator_at_the_same_operating_point(tmp_path):
 
 def test_raising_the_confidence_trades_recall_for_quiet(tmp_path):
     run_dir, key, _probs, _true = _scored_run(tmp_path, spread=0.4, seed=4)
-    loose = rescore.rescore(run_dir, key, rescore.Decision(confidence=0.50))
-    tight = rescore.rescore(run_dir, key, rescore.Decision(confidence=0.99))
+    loose = rescore.rescore(run_dir, key, rescore.Decision(mode="shared", confidence=0.50))
+    tight = rescore.rescore(run_dir, key, rescore.Decision(mode="shared", confidence=0.99))
 
     assert tight["recall_macro_targets"] <= loose["recall_macro_targets"]
     assert tight["false_per_1000_negatives"] <= loose["false_per_1000_negatives"]
@@ -135,6 +135,15 @@ def test_val_fitted_modes_need_a_stored_val_pass(tmp_path):
     assert got["thresholds"]["_negative"] == pytest.approx(0.5)
 
 
+def test_the_default_reading_has_no_threshold(tmp_path):
+    """A test measures the classifier. A live threshold is simulated only on request."""
+    run_dir, key, _p, _t = _scored_run(tmp_path)
+    strict = rescore.rescore(run_dir, key, rescore.Decision(confidence=0.99, margin=0.5, negative_max=0.01))
+    loose = rescore.rescore(run_dir, key, rescore.Decision.from_payload({"confidence": 0.01}))
+    assert strict["prediction_mode"] == loose["prediction_mode"] == "closed_set_argmax"
+    assert strict["confusion"] == loose["confusion"]
+
+
 def test_argmax_drops_every_gate(tmp_path):
     run_dir, key, _p, _t = _scored_run(tmp_path)
     got = rescore.rescore(run_dir, key, rescore.Decision(mode="argmax", confidence=0.99))
@@ -152,8 +161,8 @@ def test_argmax_block_is_reported_whatever_the_bar_is_set_to(tmp_path):
     in the same block, and it must not move when the bar does.
     """
     run_dir, key, _p, _t = _scored_run(tmp_path)
-    strict = rescore.rescore(run_dir, key, rescore.Decision(confidence=0.99, margin=0.5))
-    loose = rescore.rescore(run_dir, key, rescore.Decision(confidence=0.10, margin=0.0))
+    strict = rescore.rescore(run_dir, key, rescore.Decision(mode="shared", confidence=0.99, margin=0.5))
+    loose = rescore.rescore(run_dir, key, rescore.Decision(mode="shared", confidence=0.10, margin=0.0))
 
     assert strict["argmax"] == loose["argmax"], "argmax moved with the operating point"
     assert strict["argmax"]["recall_macro"] > 0.9
@@ -175,7 +184,7 @@ def test_argmax_counts_background_as_a_competing_class(tmp_path):
 
 def test_separation_and_abstention_describe_confidence(tmp_path):
     run_dir, key, _p, _t = _scored_run(tmp_path)
-    got = rescore.rescore(run_dir, key, rescore.Decision(margin=0.08))
+    got = rescore.rescore(run_dir, key, rescore.Decision(mode="shared", margin=0.08))
     sep = got["separation"]
     # A confident model leaves its background far from the trigger and its
     # targets far from their runner-up.
@@ -194,7 +203,7 @@ def test_decision_payload_clamps_rather_than_rejects():
     assert d.confidence == 1.0
     assert d.negative_max == 0.0
     assert d.margin == 0.08          # unparseable → default
-    assert d.mode == "shared"        # unknown → the benchmark mode
+    assert d.mode == "argmax"        # unknown → the classifier alone
     assert d.budget_per_1000 == 1000.0
     assert rescore.Decision.from_payload(None).confidence == 0.90
 

@@ -187,5 +187,5 @@ def test_the_decision_records_what_it_measured(tmp_path, monkeypatch):
     decision, _ = _decision(monkeypatch, tmp_path, fp16_recall=0.9, int8_recall=0.89)
     assert decision["metric"] == "recall_at_1_per_1000"
     assert decision["tolerance"] == pytest.approx(0.02)
-    assert decision["rule"].startswith("fixed@")
+    assert decision["rule"] == "argmax"
     assert decision["decided_at"]

@@ -89,8 +89,11 @@ metadata, not a class.
   *and* named) against false fires per 1000 non-target val clips, with the full
   runtime decision applied, over the false-alarm range the val negatives can
   resolve. Fixed-0.9 recall/false-fire numbers are diagnostics only.
-- Thresholds are calibrated after training against negative clips to a
-  per-1000 budget.
+- **Tests measure the classifier alone** (decided 2026-12-24): the strongest
+  class wins, with no onset detection and no threshold. Rules with a threshold
+  simulate a live setting and are only used when asked for.
+- Thresholds are for live use. They are calibrated after training against
+  negative clips to a per-1000 budget.
 
 ## Runtime
 

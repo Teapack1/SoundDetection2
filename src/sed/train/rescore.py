@@ -45,10 +45,11 @@ log = logging.getLogger(__name__)
 
 NEGATIVE_CLASS = "_negative"
 
-# How a stored score matrix becomes a pass/fail. `shared` is the benchmark — one
-# confidence for every model, so the column compares models. The others put each
-# model at its own operating point, so they compare deployments.
-DECISION_MODES: tuple[str, ...] = ("shared", "deployed", "val_f1", "val_precision", "argmax")
+# How a stored score matrix becomes a pass/fail. `argmax` (the default) tests the
+# classifier alone: the strongest class wins, with no threshold. The others
+# simulate a live setting: `shared` puts one confidence on every model, the rest
+# put each model at its own operating point.
+DECISION_MODES: tuple[str, ...] = ("argmax", "shared", "deployed", "val_f1", "val_precision")
 
 # The recall a venue product is expected to hold; the operating window is
 # measured against it.
@@ -62,7 +63,7 @@ class Decision:
     confidence: float = 0.90
     negative_max: float = 0.50
     margin: float = 0.08
-    mode: str = "shared"
+    mode: str = "argmax"
     target_precision: float = 0.90
     budget_per_1000: float = 1.0
     recall_floor: float = DEFAULT_RECALL_FLOOR
@@ -83,12 +84,12 @@ class Decision:
             except (TypeError, ValueError):
                 return fallback
 
-        mode = str(data.get("mode") or "shared").strip().lower()
+        mode = str(data.get("mode") or "argmax").strip().lower()
         return cls(
             confidence=_num("confidence", 0.90, 0.0, 1.0),
             negative_max=_num("negative_max", 0.50, 0.0, 1.0),
             margin=_num("margin", 0.08, 0.0, 1.0),
-            mode=mode if mode in DECISION_MODES else "shared",
+            mode=mode if mode in DECISION_MODES else "argmax",
             target_precision=_num("target_precision", 0.90, 0.05, 0.999),
             budget_per_1000=_num("budget_per_1000", 1.0, 0.0, 1000.0),
             recall_floor=_num("recall_floor", DEFAULT_RECALL_FLOOR, 0.0, 1.0),
