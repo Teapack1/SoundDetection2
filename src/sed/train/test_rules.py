@@ -24,8 +24,8 @@ DEPLOYED_TEST_SECTION = "deployed_test"
 # id is the storage key (manifest + reports), so it has to be stable.
 
 RULE_KINDS: tuple[str, ...] = (
-    "argmax",         # highest-scoring class wins, no threshold at all (the default)
     "fixed",          # target class must reach a shared fixed confidence
+    "argmax",         # highest-scoring class wins, no threshold at all
     "val_f1",         # per-class thresholds fitted for max F1 on the run's val
     "val_precision",  # per-class thresholds fitted to a val precision floor
     "deployed",       # the run's own runtime_settings.json decision layer
@@ -47,16 +47,6 @@ RULE_PARAM_DEFAULTS: dict[str, float] = {"fixed": 0.90, "val_precision": 0.90}
 # val-fitted ones fit thresholds on CHECKPOINT probabilities, so applying them to
 # a quantized IR would silently compare two different decision layers.
 RULE_KIND_INFO: dict[str, dict] = {
-    "argmax": {
-        "label_template": "argmax",
-        "benchmark": True,
-        "on_exported": True,
-        "param_label": "",
-        "how": (
-            "the highest-scoring class wins, no threshold at all — "
-            "tests the classifier itself, not a live setting"
-        ),
-    },
     "fixed": {
         "label_template": "≥ {param}",
         "benchmark": True,
@@ -65,6 +55,16 @@ RULE_KIND_INFO: dict[str, dict] = {
         "how": (
             "a target class must reach this confidence to count as detected — "
             "the same rule for every model, per-run calibration ignored"
+        ),
+    },
+    "argmax": {
+        "label_template": "argmax",
+        "benchmark": True,
+        "on_exported": True,
+        "param_label": "",
+        "how": (
+            "the highest-scoring class wins, no threshold at all — "
+            "discriminative quality, immune to calibration"
         ),
     },
     "val_f1": {

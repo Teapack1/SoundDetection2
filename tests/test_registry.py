@@ -281,36 +281,6 @@ def test_evaluate_run_cli_all_models_replaces_existing_reports(project_root, mon
     assert "evaluated 2/2 model(s)" in result.output
 
 
-def test_evaluate_cli_tests_the_classifier_without_a_threshold(monkeypatch, project_root):
-    """No --threshold: the strongest class wins and saved live settings are ignored."""
-    import importlib
-
-    from typer.testing import CliRunner
-
-    from sed import cli
-
-    project_id, _ = project_root
-    mid = "2026-06-12_1015-long-baseline-model-id"
-    _seed_model(project_id, mid, {"model_id": mid, "created_at": "2026-06-12T10:15:00Z"})
-    calls: list[dict] = []
-    eval_mod = importlib.import_module("sed.train.eval")
-
-    def fake_evaluate_run(cfg, project, model_id, **how):
-        calls.append(how)
-        return {
-            "n_samples": 17, "accuracy": 0.91, "probability_mode": "softmax",
-            "f1_macro_targets": 0.92, "ap_macro_targets": 0.93,
-        }
-
-    monkeypatch.setattr(eval_mod, "evaluate_run", fake_evaluate_run)
-    result = CliRunner().invoke(cli.app, ["evaluate", "--project", project_id, "--model-id", mid])
-
-    assert result.exit_code == 0, result.output
-    assert calls == [{
-        "decision": "argmax", "use_runtime_settings": False, "rule": eval_mod.TestRule("argmax"),
-    }]
-
-
 def test_evaluate_run_cli_all_models_rejects_model_argument(project_root):
     from typer.testing import CliRunner
 

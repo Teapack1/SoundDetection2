@@ -1834,8 +1834,8 @@ def train_cmd(
     test_rule: Optional[List[str]] = typer.Option(
         None, "--test-rule",
         help="Frozen-test decision rule to score when training finishes, e.g. "
-             "'argmax' (default, no threshold), 'fixed@0.90', 'deployed'. Repeatable; "
-             "overrides training.auto_test_rules. Same rule ids `sed evaluate benchmark` writes.",
+             "'fixed@0.90', 'argmax', 'deployed'. Repeatable; overrides "
+             "training.auto_test_rules. Same rule ids `sed evaluate benchmark` writes.",
     ),
     no_export: bool = typer.Option(False, "--no-export",
                                     help="Skip ONNX + OpenVINO export."),
@@ -2454,8 +2454,9 @@ def evaluate_main(
     threshold: Optional[float] = typer.Option(
         None,
         help=(
-            "Simulate a live setting: a target counts only above this confidence. "
-            "By default the strongest class wins, with no threshold."
+            "Override all positive-class decision thresholds. By default evaluation "
+            "uses per-class thresholds from config, falling back to "
+            "inference.default_threshold."
         ),
     ),
     all_models: bool = typer.Option(
@@ -2465,9 +2466,6 @@ def evaluate_main(
     ),
 ) -> None:
     """Score trained model(s) against the project's frozen test set.
-
-    Tests the classifier alone: the strongest class wins, with no onset
-    detection and no threshold. Pass --threshold to simulate a live setting.
 
     Run with no subcommand to regenerate the frozen-test report for the active
     model (or --model-id <id>, or --all). Reads the checkpoint and runs it over
@@ -2489,13 +2487,9 @@ def evaluate_main(
     _setup_logging()
     from sed.config import load_config
     from sed.train import registry
-    from sed.train.eval import TestRule, evaluate_run
+    from sed.train.eval import evaluate_run
     if all_models and model_id is not None:
         raise typer.BadParameter("pass either --model-id or --all, not both")
-    how = (
-        {"decision": "argmax", "use_runtime_settings": False, "rule": TestRule("argmax")}
-        if threshold is None else {"threshold": threshold}
-    )
 
     cfg = load_config(project)
     if all_models:
@@ -2514,7 +2508,7 @@ def evaluate_main(
         for idx, mid in enumerate(model_ids, start=1):
             console.print(f"\n[{idx}/{len(model_ids)}] [cyan]{escape(mid)}[/cyan]")
             try:
-                metrics = evaluate_run(cfg, project, mid, **how)
+                metrics = evaluate_run(cfg, project, mid, threshold=threshold)
             except Exception as exc:  # noqa: BLE001 - keep evaluating remaining models.
                 failures.append((mid, str(exc)))
                 console.print(f"[red]failed[/red] {escape(mid)}: {escape(str(exc))}")
@@ -2538,7 +2532,7 @@ def evaluate_main(
             )
     else:
         resolved = _resolve_model_id(project, model_id)
-    metrics = evaluate_run(cfg, project, resolved, **how)
+    metrics = evaluate_run(cfg, project, resolved, threshold=threshold)
     console.print(_evaluation_result_line(resolved, metrics))
 
 
@@ -2550,8 +2544,8 @@ def evaluate_benchmark_cmd(
         help="Optional single model id or #N handle. Default: every model.",
     ),
     rule: str = typer.Option(
-        "argmax", "--rule",
-        help="Decision rule: argmax | fixed | val-f1 | val-precision | deployed."),
+        "fixed", "--rule",
+        help="Decision rule: fixed | argmax | val-f1 | val-precision | deployed."),
     threshold: float = typer.Option(
         0.90, "--threshold", "-t",
         help="Rule parameter: the confidence gate for --rule fixed, the val "
@@ -2562,10 +2556,10 @@ def evaluate_benchmark_cmd(
 ) -> None:
     """Score model(s) on the current frozen test under one decision rule.
 
-    A rule is how probabilities become a pass/fail. `argmax` (the default) tests
-    the classifier alone: the strongest class wins, with no threshold. The others
-    simulate a live setting. `fixed` applies the same confidence gate to every
-    model and ignores each bundle's runtime_settings.json; `val-f1` / `val-precision` fit per-class thresholds on
+    A rule is how probabilities become a pass/fail. `fixed` (the default)
+    applies the same confidence gate to every model and ignores each bundle's
+    runtime_settings.json — the like-for-like comparison. `argmax` drops
+    thresholds entirely; `val-f1` / `val-precision` fit per-class thresholds on
     each run's own val split without saving them; `deployed` uses the bundle's
     own decision layer. Each rule is stored separately under `frozen_test` in
     the manifest, so rules accumulate instead of overwriting each other.
@@ -2640,9 +2634,10 @@ def evaluate_deployed_cmd(
         help="IR precision to score: fp16 | int8 | auto (the deployed one). "
              "Repeatable — each precision is stored separately."),
     rule: str = typer.Option(
-        "argmax", "--rule",
-        help="Decision rule: argmax (strongest class, no threshold) | deployed "
-             "(the run's own live thresholds) | fixed."),
+        "deployed", "--rule",
+        help="Decision rule: deployed (the run's own layer — what production "
+             "delivers) | fixed | argmax (hold the decision fixed to isolate "
+             "quantisation cost)."),
     threshold: float = typer.Option(
         0.90, "--threshold", "-t", help="Confidence gate for --rule fixed."),
 ) -> None:

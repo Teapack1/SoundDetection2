@@ -231,8 +231,6 @@ uv run sed evaluate --project <project_id> --all             # Every model
 uv run sed models compare --project <project_id>             # Side-by-side metrics + epochs/artifacts; copy full IDs from the header
 uv run sed models select --project <project_id> <model_id>   # Set the active model
 ```
-A test measures the classifier alone: every clip is scored and the strongest class wins, with no onset detection and no threshold. Thresholds belong to live use. To simulate one, pass `--threshold 0.9`, or change **reading** above the table in Runs & compare.
-
 After changing the frozen test set, re-`compose` then `evaluate --all` so every model is scored on the same test. To re-score a single model on the current frozen test without the CLI, use the **Evaluate** button in the Inspect **Frozen test** tab (after Compose) — it refreshes that model's predictions and confusion matrix.
 
 ---

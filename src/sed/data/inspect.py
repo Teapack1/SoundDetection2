@@ -2518,7 +2518,7 @@ def _frozen_evaluation_state(
     selected = next((row for row in options if row["rule_id"] == requested), None)
     if selected is None:
         selected = next(
-            (row for row in options if row["rule_id"] == "argmax" and row["status"] == "ready"),
+            (row for row in options if row["rule_id"] == "fixed@0.90" and row["status"] == "ready"),
             None,
         )
     if selected is None:
@@ -2526,7 +2526,7 @@ def _frozen_evaluation_state(
     if selected is None:
         selected = next((row for row in options if row.get("report")), None)
     if selected is None:
-        selected = next((row for row in options if row["rule_id"] == "argmax"), None)
+        selected = next((row for row in options if row["rule_id"] == "fixed@0.90"), None)
     if selected is None and options:
         selected = options[0]
     selected_rule_id = str(selected.get("rule_id") or "") if selected else ""
@@ -8615,6 +8615,8 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
               <label class="check step-head" data-tip="Runs the finished model once over the frozen test and the validation split, and saves the per-clip scores. Those scores are what Runs &amp; compare re-cuts: every metric, threshold and confusion matrix there is derived from them, so changing the confidence later never needs the model again.">
                 <input id="train-auto_test" type="checkbox" checked> <b>Score on the frozen test</b></label>
               <div class="step-body">
+                <label data-tip="The confidence stored with the run's headline numbers. It is only a starting point — Runs &amp; compare can re-derive every metric at any confidence from the saved scores, without re-running anything.">confidence
+                  <input id="train-auto_test_threshold" type="number" step="0.01" min="0.01" max="0.99" value="0.90"></label>
                 <span class="field-hint" id="train-after-test-summary"></span>
               </div>
             </section>
@@ -8771,19 +8773,11 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
             data-tip="Runs the missing models over this benchmark once and stores their per-clip scores, so the whole table sits on one test set.&#10;&#10;One click, nothing to configure: there is only one thing that can be done to an unscored run, and every metric, threshold and confusion matrix is derived from the stored scores afterwards without touching a model again.">Score missing runs</button>
         </div>
         <div class="opbar-row">
-          <label class="opbar-field" data-tip="How a clip counts as detected. &#39;strongest class&#39; tests the classifier itself: the highest score wins, with no onset detection and no threshold. The other choices simulate a live setting. &#39;shared&#39; puts every model at the same confidence; the remaining three put each model at its own operating point, so they compare deployments, not models.">reading
-            <select id="train-op-mode">
-              <option value="argmax">strongest class, no threshold</option>
-              <option value="shared">shared confidence</option>
-              <option value="deployed">each run's deployed thresholds</option>
-              <option value="val_f1">refit: max F1 on val</option>
-              <option value="val_precision">refit: precision floor on val</option>
-            </select></label>
           {# The confidence is a slider as well as a number: the question it
              answers — how does this model behave as the gate moves — is a shape,
              not a value, and the whole table re-derives from stored scores fast
              enough to watch it move. #}
-          <label class="opbar-field opbar-slider-field" data-tip="Simulates a live threshold: the confidence a target class must reach to count as detected. Used only when the reading is set to shared confidence.&#10;&#10;**Drag it.** Every score below — including the confusion matrix in the run detail and in Compare — is re-derived from per-clip probabilities stored at scoring time. No model is loaded and no GPU is touched, so you can watch performance change across the whole confidence range in real time.&#10;&#10;Columns marked threshold-free (R@FP, band-pAUC, AP, R@argmax) will not move: they choose their own operating point.">confidence
+          <label class="opbar-field opbar-slider-field" data-tip="Confidence a target class must reach to count as detected. The same value for every model, so the columns compare models rather than calibrations.&#10;&#10;**Drag it.** Every score below — including the confusion matrix in the run detail and in Compare — is re-derived from per-clip probabilities stored at scoring time. No model is loaded and no GPU is touched, so you can watch performance change across the whole confidence range in real time.&#10;&#10;Columns marked threshold-free (R@FP, band-pAUC, AP, R@argmax) will not move: they choose their own operating point.">confidence
             <span class="opbar-slider-wrap">
               <input id="train-op-confidence-slider" type="range" min="0.01" max="1" step="0.01" value="0.90">
               <input id="train-op-confidence" type="number" step="0.01" min="0.01" max="1" value="0.90">
@@ -8798,6 +8792,14 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
               <input id="train-op-negmax" type="number" step="0.05" min="0" max="1" value="0.50"></label>
             <label class="opbar-field" data-tip="Minimum lead the winning target must hold over the runner-up. With several distinct targets this is what stops an ambiguous clip firing the wrong event — at the cost of some recall.">margin
               <input id="train-op-margin" type="number" step="0.01" min="0" max="1" value="0.08"></label>
+            <label class="opbar-field" data-tip="Where each model's per-class thresholds come from. 'shared' puts every model at the same confidence — the only setting that compares models. 'argmax' removes the decision layer entirely, so the point columns measure the network alone. The remaining three put each model at its own operating point, so they compare deployments, not models.">thresholds
+              <select id="train-op-mode">
+                <option value="shared">shared confidence (benchmark)</option>
+                <option value="argmax">argmax — no thresholds at all</option>
+                <option value="deployed">each run's deployed thresholds</option>
+                <option value="val_f1">refit: max F1 on val</option>
+                <option value="val_precision">refit: precision floor on val</option>
+              </select></label>
             <label class="opbar-field" data-tip="Precision floor for the val-fitted mode.">precision ≥
               <input id="train-op-target-precision" type="number" step="0.05" min="0.5" max="0.99" value="0.90"></label>
           </details>
@@ -8819,22 +8821,21 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
               <b>band-pAUC</b> (integrates the whole deployable band, 0.1–20 per 1000, log-scaled),
               <b>R@argmax</b> and <b>argmax acc</b> (highest-scoring class wins, no gates at all),
               <b>AP</b>, and <b>neg-head</b>. These compare <i>models</i>.</li>
-            <li><b>Follow the reading — with a threshold, they measure model + decision layer together.</b>
-              <b>R</b>, <b>FP/1k</b>, <b>F1</b>, <b>P</b>, <b>acc</b>, <b>cross</b>, <b>abstain</b> and <b>prod-prec</b> all move
-              when you simulate a live setting and move the confidence, the negative gate or the margin.
-              With the default reading (strongest class, no threshold) nothing moves them. A gap between two runs in these columns can be pure
+            <li><b>Threshold-dependent — they measure model + decision layer together.</b>
+              <b>R@conf</b>, <b>FP/1k</b>, <b>F1</b>, <b>P</b>, <b>acc</b>, <b>cross</b>, <b>abstain</b> and <b>prod-prec</b> all move
+              when you move the confidence, the negative gate or the margin. A gap between two runs in these columns can be pure
               calibration rather than a better model — which is why the starred column is a threshold-free one.</li>
             <li><b>Set by you, not measured:</b> the <i>false-alarm budget</i> (feeds R@FP, window), the <i>recall floor</i>
               (feeds window), and the assumed <i>99.9% production background prior</i> (feeds prod-prec only — it is not a property
               of this test set).</li>
-            <li><b>calib. gap</b> = R@argmax − R — recall the simulated decision layer is throwing away. Large means the model
+            <li><b>calib. gap</b> = R@argmax − R@conf — recall the decision layer is currently throwing away. Large means the model
               already ranks the right class first and only the threshold is losing it, so lowering the confidence recovers it
               without retraining.</li>
             <li><b>window</b> — how wide a confidence range satisfies both the budget and the recall floor. A model that only works at one exact threshold will not survive a room whose noise floor moves.</li>
             <li><b>Δ&nbsp;val→test</b> — validation recall minus frozen-test recall at 0.90. A large positive gap means the run learned its own split.</li>
           </ul>
           <p style="margin:0.4rem 0 0.3rem;"><b>Prior-bound metrics</b> (opt-in columns) — <b>F1</b>, <b>P</b>, <b>accuracy</b> and <b>AP</b> all move with a test set's background:target balance, so they only compare runs scored on the same benchmark. AP additionally saturates near 1.0 once a corpus is separable: on this project it stopped distinguishing models, which is why band-pAUC replaced it as the threshold-free ranking metric.</p>
-          <p style="margin:0.4rem 0 0.3rem;"><b>What a benchmark without background clips can answer.</b> Every false-alarm metric — and therefore R@FP&nbsp;★, band-pAUC, FP/1k, window and prod-prec — needs <code>_negative</code> clips to count false fires against. A frozen test made only of target classes cannot produce them, and those columns read '—' regardless of how good the models are. What remains (R, R@argmax, cross, F1) measures only how well the classes are told apart from <i>each other</i>, never whether the model fires on an empty room.</p>
+          <p style="margin:0.4rem 0 0.3rem;"><b>What a benchmark without background clips can answer.</b> Every false-alarm metric — and therefore R@FP&nbsp;★, band-pAUC, FP/1k, window and prod-prec — needs <code>_negative</code> clips to count false fires against. A frozen test made only of target classes cannot produce them, and those columns read '—' regardless of how good the models are. What remains (R@conf, R@argmax, cross, F1) measures only how well the classes are told apart from <i>each other</i>, never whether the model fires on an empty room.</p>
           <p style="margin:0.4rem 0 0.3rem;"><b>Replicates (the <code>seeds</code> column).</b> n=1 means one run, i.e. one draw: there is no spread to compare a gap against, so a 2-point difference against another n=1 run is not a measurable result. Train the same configuration several times with the replicates control in the Train tab and the group reports mean&nbsp;±sd here — differences smaller than that sd are noise.</p>
           <p style="margin:0.4rem 0 0.3rem;"><b>Stored decision rules</b> — how a probability became a pass/fail when a run was scored under the older per-rule scheme. Kept readable for history; the operating-point bar has replaced them:</p>
           <ul class="train-guide-list" id="train-metric-guide-rules"></ul>
@@ -20088,7 +20089,7 @@ if (isInteractive) {
 
 // === Train lab =============================================================
 const TRAIN_INT_FIELDS = ["epochs","batch_size","accumulate_grad_batches","warmup_epochs","patience","seed","num_workers","crop_jitter_ms","specaugment_freq_mask","specaugment_time_mask","fine_tune_warmup_epochs"];
-const TRAIN_FLOAT_FIELDS = ["lr_backbone","lr_head","weight_decay","head_dropout","focal_gamma_pos","focal_gamma_neg","lr_layer_decay","ssl_ema_decay","mixup_alpha","calibrate_per_1000","int8_max_regression"];
+const TRAIN_FLOAT_FIELDS = ["lr_backbone","lr_head","weight_decay","head_dropout","focal_gamma_pos","focal_gamma_neg","lr_layer_decay","ssl_ema_decay","mixup_alpha","calibrate_per_1000","auto_test_threshold","int8_max_regression"];
 const TRAIN_SCI_FIELDS = ["lr_backbone","lr_head","weight_decay","lr_layer_decay","ssl_ema_decay","mixup_alpha"];
 const TRAIN_SELECT_FIELDS = ["precision","loss","fine_tune_policy","pretraining_objective","class_balance","calibrate_negsrc","transfer_head_init"];
 const TRAIN_CHECK_FIELDS = ["specaugment_enabled","auto_export","freeze_batchnorm","bn_recalibrate","head_dropout_auto","calibrate_after","auto_test","export_verify_int8"];
@@ -21324,6 +21325,8 @@ function updateAfterTrainingGating() {
         });
     const int8Tol = trainEl("int8_max_regression");
     if (int8Tol) int8Tol.disabled = !verifyOn;
+    const confEl = trainEl("auto_test_threshold");
+    if (confEl) confEl.disabled = !testOn;
     // An architecture with no OpenVINO path has no target to choose between,
     // so the whole group goes dead rather than just the checkbox.
     const targetEl = trainEl("export_target");
@@ -21344,6 +21347,7 @@ function updateAfterTrainingGating() {
 // One plain-language line per step, saying what will actually happen — and, for
 // the frozen test, whether the set can answer the question at all.
 function renderAfterTrainingSummaries(s) {
+    const conf = Number((trainEl("auto_test_threshold") || {}).value || 0.9);
     const testEl = trainEl("after-test-summary");
     if (testEl) {
         if (!s.hasTest) {
@@ -21356,7 +21360,7 @@ function renderAfterTrainingSummaries(s) {
                 ? " <span class=\"warn\">⚠ no background clips: false positives cannot be measured on this set.</span>" : "";
             testEl.innerHTML = trainEsc(bits.join(" · "))
                 + (bits.length ? " · " : "")
-                + "the strongest class wins, no onset and no threshold." + warn;
+                + "scores saved per clip, so any confidence can be read back later." + warn;
         }
     }
     const bnEl = trainEl("after-bn-summary");
@@ -21569,10 +21573,12 @@ function trainReadOverrides() {
     TRAIN_FLOAT_FIELDS.forEach(f => { const el = trainEl(f); if (el && el.value !== "") o.training[f] = parseFloat(el.value); });
     TRAIN_SELECT_FIELDS.forEach(f => { const el = trainEl(f); if (el) o.training[f] = el.value; });
     TRAIN_CHECK_FIELDS.forEach(f => { const el = trainEl(f); if (el) o.training[f] = el.checked; });
-    // Scoring travels as a rule id: the manifest, the CLI and the batch job all
-    // key on it. A test measures the classifier alone, with no threshold; other
-    // readings are derived from the stored scores afterwards.
-    o.training.auto_test_rules = o.training.auto_test ? ["argmax"] : [];
+    // Scoring still travels as a rule id — the manifest, the CLI and the batch
+    // job all key on it — but there is exactly one now: the confidence the run
+    // records its headline numbers at. Every other operating point is derived
+    // from the stored scores afterwards.
+    const conf = Number(o.training.auto_test_threshold || 0.9);
+    o.training.auto_test_rules = o.training.auto_test ? ["fixed@" + conf.toFixed(2)] : [];
     o.training.export_targets = selectedExportTargets();
     collectCalibrateMode(o.training);
     const desc = trainEl("description"); o.description = desc ? desc.value : "";
@@ -22202,11 +22208,10 @@ async function loadTrainRuns() {
 // The one thing that genuinely cannot be re-derived is a different TEST SET, so
 // that is a selector rather than a slider — the table reports on one benchmark
 // at a time and names the runs that are missing from it.
-// v2: the default reading became the classifier alone (mode "argmax").
-const OP_STORE = "sed.trainOperatingPoint.v2";
+const OP_STORE = "sed.trainOperatingPoint.v1";
 const OP_DEFAULTS = {
     test_hash: "", confidence: 0.90, budget_per_1000: 1.0, recall_floor: 0.90,
-    negative_max: 0.50, margin: 0.08, mode: "argmax", target_precision: 0.90,
+    negative_max: 0.50, margin: 0.08, mode: "shared", target_precision: 0.90,
 };
 let TRAIN_OP = Object.assign({}, OP_DEFAULTS);
 let TRAIN_TEST_SETS = [];        // benchmarks any loaded run holds scores for
@@ -22314,7 +22319,7 @@ function renderOpVerdict() {
         + "so no false alarm can be observed on it.</b> Every column defined against a false-alarm rate is "
         + "therefore blank, not zero: <b>R@FP&nbsp;★</b>, <b>band-pAUC</b>, <b>FP/1k</b>, <b>window</b> and "
         + "<b>prod-prec</b>. The false-fire budget and the recall floor above constrain nothing. "
-        + "What still works: <b>R</b>, <b>R@argmax</b>, <b>cross</b> and <b>F1</b> — but they describe only "
+        + "What still works: <b>R@conf</b>, <b>R@argmax</b>, <b>cross</b> and <b>F1</b> — but they describe only "
         + "how well the model tells the target classes apart from <i>each other</i>, never whether it fires on an "
         + "empty room. <span class=\"opbar-verdict-fix\">Fix: add <code>_negative</code> clips to the frozen test "
         + "(Library tab → frozen test) and re-score. Until then no number here can rank models on false alarms, "
@@ -22463,9 +22468,9 @@ function runDyn(run) { return (run && TRAIN_DYN[run.model_id]) || null; }
 
 // Validation-to-test recall drop. The stored val figure is the one the
 // checkpoint selector used, recorded at a fixed 0.90 gate, so this is only a
-// like-for-like comparison while the table simulates that same confidence.
+// like-for-like comparison while the table sits at that same confidence.
 function valTestGap(run) {
-    if (TRAIN_OP.mode !== "shared" || Math.abs(TRAIN_OP.confidence - 0.9) > 1e-9) return null;
+    if (Math.abs(TRAIN_OP.confidence - 0.9) > 1e-9) return null;
     const d = runDyn(run);
     if (!d || d.recall_macro_targets == null) return null;
     if (!run || run.val_recall_at_0_9 == null) return null;
@@ -22491,7 +22496,7 @@ const RUNS_COLS_STORE = "sed.trainRunsColumns.v3";
 
 // Preference order when ranking discovered rules; benchmark rules first, since
 // those are the ones that compare models.
-const RULE_KIND_ORDER = ["argmax", "fixed", "val_precision", "val_f1", "deployed"];
+const RULE_KIND_ORDER = ["fixed", "argmax", "val_precision", "val_f1", "deployed"];
 
 function runFrozenTest(run) { return (run && run.frozen_test) || {}; }
 function runDeployedTest(run) { return (run && run.deployed_test) || {}; }
@@ -22642,24 +22647,15 @@ const RUNS_COL_GROUPS = {
     deploy: "deployed (OpenVINO IR)",
 };
 
-// How the clips were read, in a few words.
-function opPointLabel() {
-    if (TRAIN_OP.mode === "argmax") return "strongest class, no threshold";
-    if (TRAIN_OP.mode === "shared") return "≥ " + Number(TRAIN_OP.confidence).toFixed(2);
-    return TRAIN_OP.mode.replace("_", "-");
-}
-
-// True when every model is read the same way, so columns compare models.
-function opComparesModels() { return TRAIN_OP.mode === "argmax" || TRAIN_OP.mode === "shared"; }
-
 // The frozen-test header states the operating point every column under it was
 // derived at, so a screenshot of the table is self-describing.
 function frozenGroupLabel() {
     const t = activeTestSet();
     const bits = [];
     if (t) bits.push((t.name || TEST_SET_NAMES[t.hash] || "#" + runsFmtHash(t.hash)));
-    bits.push(opPointLabel());
+    bits.push("≥ " + Number(TRAIN_OP.confidence).toFixed(2));
     bits.push("≤ " + Number(TRAIN_OP.budget_per_1000) + "/1k");
+    if (TRAIN_OP.mode !== "shared") bits.push(TRAIN_OP.mode.replace("_", "-"));
     return "frozen test · " + bits.join(" · ");
 }
 
@@ -22671,13 +22667,13 @@ function groupLabel(groupId) {
         const t = activeTestSet();
         return {
             text: frozenGroupLabel(),
-            nature: ruleNature(opComparesModels()),
+            nature: ruleNature(TRAIN_OP.mode === "shared"),
             tip: "Derived from stored per-clip scores on this benchmark"
                 + (t && t.n_samples ? " (" + t.n_samples + " clips)" : "")
                 + ", at the operating point set above. Change any control there and every"
                 + " column below re-derives — no model is re-run. "
-                + (opComparesModels()
-                    ? "Every model is read the same way, so these columns compare MODELS."
+                + (TRAIN_OP.mode === "shared"
+                    ? "One shared confidence for every model, so these columns compare MODELS."
                     : "Each model at its own operating point, so these columns compare DEPLOYMENTS."),
         };
     }
@@ -22877,14 +22873,14 @@ const RUNS_COLS_BASE = [
     // its own split. Only meaningful at the 0.90 gate the training-time val
     // metric was recorded at, so it blanks elsewhere rather than comparing two
     // different operating points.
-    { id: "val_gap", group: "val", label: "Δ val→test", def: false, sort: "num", num: true,
-      tip: "Validation recall minus frozen-test recall, both at 0.90 confidence. Near zero means the run generalises; a large positive gap means it learned its own validation split. Blank unless the table simulates a shared confidence of 0.90 — comparing recall at two different thresholds would not be a generalisation gap.",
+    { id: "val_gap", group: "val", label: "Δ val→test", def: true, sort: "num", num: true,
+      tip: "Validation recall minus frozen-test recall, both at 0.90 confidence. Near zero means the run generalises; a large positive gap means it learned its own validation split. Blank unless the confidence above is 0.90 — comparing recall at two different thresholds would not be a generalisation gap.",
       val: r => valTestGap(r),
       cell: r => {
           const g = valTestGap(r);
           if (g == null) {
-              return (TRAIN_OP.mode !== "shared" || Math.abs(TRAIN_OP.confidence - 0.9) > 1e-9)
-                  ? "<span class=\"cond-missing\" data-tip=\"The stored validation recall was measured at a confidence of 0.90; choose 'shared confidence' at 0.90 above to compare like with like.\">—</span>"
+              return Math.abs(TRAIN_OP.confidence - 0.9) > 1e-9
+                  ? "<span class=\"cond-missing\" data-tip=\"The stored validation recall was measured at 0.90; set the confidence above back to 0.90 to compare like with like.\">—</span>"
                   : "<span class=\"cond-missing\">—</span>";
           }
           const cls = g > 0.10 ? "metric-chip-warn-note" : "";
@@ -23056,7 +23052,7 @@ function opNum(v, digits) { return Number(v).toFixed(digits == null ? 2 : digits
 function opDecisionSentence() {
     const gates = "negative gate suppresses when _negative > " + opNum(TRAIN_OP.negative_max)
         + ", margin gate abstains when the top two targets are within " + opNum(TRAIN_OP.margin);
-    if (TRAIN_OP.mode === "argmax") return "the strongest class wins, no confidence and no gates";
+    if (TRAIN_OP.mode === "argmax") return "argmax — no confidence and no gates at all";
     if (TRAIN_OP.mode === "deployed") return "each run's OWN saved per-class thresholds (they differ per row); " + gates;
     if (TRAIN_OP.mode === "val_f1") return "per-class thresholds refit for max F1 on each run's own val split (they differ per row); " + gates;
     if (TRAIN_OP.mode === "val_precision") return "per-class thresholds refit to precision ≥ " + opNum(TRAIN_OP.target_precision)
@@ -23066,7 +23062,7 @@ function opDecisionSentence() {
 
 // "Depends on the decision layer" prefix, for metrics computed at the point.
 function opGated(extra) {
-    return (TRAIN_OP.mode === "argmax" ? "**No threshold: " : "**Threshold-dependent: ") + opDecisionSentence() + "."
+    return "**Threshold-dependent: " + opDecisionSentence() + "."
         + (extra ? " " + extra : "") + "**";
 }
 
@@ -23105,7 +23101,7 @@ const DYN_METRICS = [
       what: () => OP_FREE + " Fixed values: the band it integrates over — 0.1 to 20 false fires per 1000, log-spaced.\n"
           + "*band-pAUC = average of max-recall(rate) over rate ∈ [0.1, 20] per 1000, averaged in log₁₀(rate)*\n"
           + "Ranks models without committing to one budget: the area under the recall-vs-false-alarm curve, restricted to the region a venue actually operates in. Log-spaced because the difference between 0.1 and 1 false fires matters far more than between 15 and 20. This is what AP should have been for this product — AP integrates over regions nothing will ever run in." },
-    { key: "recall_macro_targets", label: "R", def: true,
+    { key: "recall_macro_targets", label: "R@conf", def: true,
       what: () => opGated() + "\n"
           + "*R = mean over target classes of (clips of that class that fired that class) / (clips of that class)*\n"
           + "The share of real events caught at the current decision layer. Macro, so a thin class weighs as much as a fat one. A clip that fires the WRONG target counts as a miss here, not a hit — the classes drive different events. Compare against R@argmax: a large drop means the model knows the answer but is not confident enough to pass the gate." },
@@ -23119,14 +23115,14 @@ const DYN_METRICS = [
           + "*window = max{t : recall(t) ≥ " + opNum(TRAIN_OP.recall_floor) + "} − min{t : FP-per-1000(t) ≤ "
           + opNum(TRAIN_OP.budget_per_1000, 2) + "}*\n"
           + "How much room the operating point has. False alarms fall as the threshold rises and recall falls with it, so the budget sets the window's floor and the recall floor sets its ceiling. Wide means the confidence can drift with the room and the product still holds. **Negative means no single threshold satisfies both at once** — a failure no point metric reveals, because each constraint is individually satisfiable." },
-    { key: "argmax_recall", label: "R@argmax", def: false, derived: true,
+    { key: "argmax_recall", label: "R@argmax", def: true, derived: true,
       what: () => OP_FREE + " The decision is simply: highest-scoring class wins, `_negative` competing as an ordinary class.\n"
           + "*R@argmax = mean over target classes of (clips whose highest score was the right class) / (clips of that class)*\n"
-          + "What the network actually learned, with the decision layer removed. Every other recall on this row is a measurement of *model + calibration*; this one is the model alone, so two runs can be compared here even if one is badly calibrated. Read it against R: **R@argmax high and R low is a calibration problem** — the right class already wins, it just is not confident enough to clear the gate, and no retraining is needed to fix it. Both low means the model does not separate the classes." },
+          + "What the network actually learned, with the decision layer removed. Every other recall on this row is a measurement of *model + calibration*; this one is the model alone, so two runs can be compared here even if one is badly calibrated. Read it against R@conf: **R@argmax high and R@conf low is a calibration problem** — the right class already wins, it just is not confident enough to clear the gate, and no retraining is needed to fix it. Both low means the model does not separate the classes." },
     { key: "argmax_gap", label: "calib. gap", def: false, digits: 3, derived: true,
-      what: () => "**Difference of two columns on this row: R@argmax minus R. R@argmax is threshold-free; R uses "
+      what: () => "**Difference of two columns on this row: R@argmax minus R@conf. R@argmax is threshold-free; R@conf uses "
           + opDecisionSentence() + ".**\n"
-          + "*calib. gap = R@argmax − R*\n"
+          + "*calib. gap = R@argmax − R@conf*\n"
           + "Recall the decision layer is currently throwing away. Near zero: the gates cost nothing, the model is already calibrated for this operating point. Large: the model ranks the right class first but scores it below the threshold, so the recall is recoverable by lowering the confidence (or refitting thresholds) rather than by training a better model. Negative is possible and means the gates are *rescuing* clips argmax gets wrong — usually by suppressing `_negative` confusions." },
     { key: "argmax_accuracy", label: "argmax acc", def: false, derived: true,
       what: () => OP_FREE + "\n"
@@ -23528,7 +23524,7 @@ function renderTrainRunsStaleness(runs) {
     const parts = [];
     const found = discoveredRules();
     if (!found.length) {
-        parts.push("ℹ No run has been scored on the frozen test yet — select runs and use “Batch evaluate…” to score them under a decision rule (default: strongest class, no threshold).");
+        parts.push("ℹ No run has been scored on the frozen test yet — select runs and use “Batch evaluate…” to score them under a decision rule (default: target class ≥ 0.90).");
     }
     // One line per rule band actually on screen: a rule is only a comparison
     // when every run carries it, and carries it from the SAME frozen test.
@@ -23590,7 +23586,7 @@ function renderBatchRuleOptions() {
     if (sel && !sel.options.length) {
         sel.innerHTML = TRAIN_RULE_CATALOG.filter(r => r.on_exported)
             .map(r => "<option value=\"" + trainEsc(r.kind) + "\""
-                + (r.kind === "argmax" ? " selected" : "") + ">" + trainEsc(r.label) + "</option>").join("");
+                + (r.kind === "deployed" ? " selected" : "") + ">" + trainEsc(r.label) + "</option>").join("");
     }
     updateTrainBatchControls();
 }
@@ -23607,7 +23603,7 @@ function updateTrainBatchControls() {
     const fills = trainEl("batch-exported-fills");
     if (fills) {
         const precs = selectedBatchPrecisions();
-        const kind = (trainEl("batch-exported-rule") || {}).value || "argmax";
+        const kind = (trainEl("batch-exported-rule") || {}).value || "deployed";
         fills.innerHTML = (irOn && precs.length)
             ? "→ fills " + precs.map(p => "<b>deployed " + trainEsc(p) + " · "
                 + trainEsc(ruleLabelFor(kind, null)) + "</b>").join(" and ")
@@ -23634,15 +23630,15 @@ function batchScoresCheckpoint() {
 }
 
 // Scoring the checkpoint travels as a rule because that is still the API's
-// shape and the manifest's storage key — but there is exactly ONE, the
-// classifier alone with no threshold. It produces the stored per-clip scores
-// plus a headline block of record; the operating-point bar re-derives every
-// number from the matrix.
-const BATCH_RULE = { kind: "argmax" };
+// shape and the manifest's storage key — but there is exactly ONE, at a fixed
+// 0.90, and its only job is to produce the stored per-clip scores plus a
+// headline block of record. Nothing in the runs table reads its threshold; the
+// operating-point bar re-derives every number from the matrix instead.
+const BATCH_HEADLINE_CONFIDENCE = 0.90;
 
 function selectedBatchRules() {
     return batchScoresCheckpoint()
-        ? [BATCH_RULE]
+        ? [{ kind: "fixed", param: BATCH_HEADLINE_CONFIDENCE }]
         : [];
 }
 
@@ -23686,7 +23682,7 @@ async function startTrainBatch() {
         class_mapping: COMPAT_CLASS_MAPPING,
         evaluate_exported: irOn,
         exported_precisions: selectedBatchPrecisions(),
-        exported_rule: { kind: (trainEl("batch-exported-rule") || {}).value || "argmax" },
+        exported_rule: { kind: (trainEl("batch-exported-rule") || {}).value || "deployed" },
         export_missing: !!(trainEl("batch-export-missing") || {}).checked,
         calibration: cal,
         target_precision: parseFloat((trainEl("batch-target-precision") || {}).value || "0.9"),
@@ -23715,7 +23711,7 @@ async function scoreMissingRuns() {
     if (st) st.textContent = "scoring " + ids.length + " run" + (ids.length === 1 ? "" : "s") + "…";
     const started = await startTrainBatchJob({
         model_ids: ids,
-        rules: [BATCH_RULE],
+        rules: [{ kind: "fixed", param: BATCH_HEADLINE_CONFIDENCE }],
         class_mapping: COMPAT_CLASS_MAPPING,
         evaluate_exported: false,
         exported_precisions: [],
@@ -24352,10 +24348,10 @@ function renderDetailDynamic() {
          "The confidence that achieves it."],
         ["band-pAUC", f(d.band_pauc), false,
          "Recall-vs-false-alarm area across the deployable band — threshold-free ranking."],
-        ["R · " + opPointLabel(), f(d.recall_macro_targets), false,
-         "Macro target recall, read as set above."],
+        ["R @" + Number(TRAIN_OP.confidence).toFixed(2), f(d.recall_macro_targets), false,
+         "Macro target recall at the confidence set above."],
         ["FP /1k neg", f(d.false_per_1000_negatives, 1), false,
-         "Background clips per 1000 that were called a target, read as set above."],
+         "Background clips per 1000 that fired a target at that confidence."],
         ["operating window", win.width == null ? "—" : f(win.width, 2), false,
          win.feasible === false
             ? "No single confidence satisfies both the budget and the recall floor."
@@ -24382,7 +24378,7 @@ function renderDetailDynamic() {
             : "");
     if (cmHost) cmHost.innerHTML = cmHtml(d.classes || [], d.confusion || []);
     const label = trainEl("detail-cm-label");
-    if (label) label.textContent = opPointLabel();
+    if (label) label.textContent = "at " + Number(TRAIN_OP.confidence).toFixed(2);
 }
 
 function runCfgVal(obj, path) {
@@ -24883,24 +24879,19 @@ function drawCompareResponse(cv, runs) {
 
     // The cursor: where the operating-point bar currently sits. Everything in
     // the table, the run detail and the matrices below is this vertical slice.
-    // The default reading has no threshold, so there is no slice to mark.
-    if (TRAIN_OP.mode === "shared") {
-        const cx = px(TRAIN_OP.confidence);
-        ctx.strokeStyle = pal.danger; ctx.lineWidth = 1.8; ctx.setLineDash([4, 3]);
-        ctx.beginPath(); ctx.moveTo(cx, pad.t); ctx.lineTo(cx, H - pad.b); ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.fillStyle = pal.danger; ctx.textAlign = cx > W / 2 ? "right" : "left"; ctx.textBaseline = "top";
-        ctx.fillText("confidence " + Number(TRAIN_OP.confidence).toFixed(2), cx + (cx > W / 2 ? -4 : 4), pad.t + 2);
-    }
+    const cx = px(TRAIN_OP.confidence);
+    ctx.strokeStyle = pal.danger; ctx.lineWidth = 1.8; ctx.setLineDash([4, 3]);
+    ctx.beginPath(); ctx.moveTo(cx, pad.t); ctx.lineTo(cx, H - pad.b); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = pal.danger; ctx.textAlign = cx > W / 2 ? "right" : "left"; ctx.textBaseline = "top";
+    ctx.fillText("confidence " + Number(TRAIN_OP.confidence).toFixed(2), cx + (cx > W / 2 ? -4 : 4), pad.t + 2);
 
     ctx.strokeStyle = pal.axis; ctx.lineWidth = 1.2;
     ctx.beginPath(); ctx.moveTo(pad.l, pad.t); ctx.lineTo(pad.l, H - pad.b); ctx.lineTo(W - pad.r, H - pad.b); ctx.stroke();
     ctx.fillStyle = pal.title; ctx.textAlign = "center"; ctx.textBaseline = "top";
     ctx.fillText("confidence gate", pad.l + plotW / 2, H - 14);
 
-    if (readout && TRAIN_OP.mode !== "shared") {
-        readout.textContent = "Simulated thresholds. The tables above read the clips by: " + opPointLabel() + ".";
-    } else if (readout) {
+    if (readout) {
         readout.textContent = "at " + Number(TRAIN_OP.confidence).toFixed(2) + ": "
             + series.map(s => {
                 const at = curveAt(s.pts, TRAIN_OP.confidence);
@@ -24937,7 +24928,7 @@ function renderCompareConfusion(runs) {
         const fp = d.false_per_1000_negatives == null ? "—" : Number(d.false_per_1000_negatives).toFixed(1);
         return "<div class=\"compare-cm\">" + head
             + cmHtml(d.classes || [], d.confusion || [])
-            + "<div class=\"compare-cm-foot\" data-tip=\"Recomputed from this run's stored per-clip scores, read as set above — no model is loaded. Rows are the true class, columns what the model decided.\">R "
+            + "<div class=\"compare-cm-foot\" data-tip=\"Recomputed from this run's stored per-clip scores at the confidence set above — no model is loaded. Rows are the true class, columns what the model decided.\">R "
             + rec + " · acc " + acc + " · FP/1k " + fp + "</div></div>";
     });
     host.innerHTML = cards.join("");
@@ -25218,7 +25209,7 @@ function compareMetricRows(runs) {
     // runs table, so a row here and a column there are the same number.
     const dynOf = r => (TRAIN_DYN[r.model_id] || null);
     if (runs.some(dynOf)) {
-        rows.push({ section: frozenGroupLabel() + " — " + ruleNature(opComparesModels()) });
+        rows.push({ section: frozenGroupLabel() + " — " + ruleNature(TRAIN_OP.mode === "shared") });
         DYN_METRICS.forEach(metric => rows.push({
             label: metric.label.replace(" ★", ""),
             best: (metric.key === "false_per_1000_negatives"
@@ -25441,7 +25432,7 @@ function renderDetailRuleOptions() {
     sel.innerHTML = TRAIN_RULE_CATALOG.map(o =>
         "<option value=\"" + trainEsc(o.kind) + "\">" + trainEsc(o.label)
         + (o.benchmark ? " — benchmark" : "") + "</option>").join("");
-    sel.value = TRAIN_RULE_CATALOG.some(o => o.kind === prev) ? prev : "argmax";
+    sel.value = TRAIN_RULE_CATALOG.some(o => o.kind === prev) ? prev : "fixed";
     updateDetailRuleControls();
 }
 
@@ -25451,7 +25442,7 @@ function renderDetailEvaluationOptions(modelId) {
     if (irRule && !irRule.options.length && TRAIN_RULE_CATALOG.length) {
         irRule.innerHTML = TRAIN_RULE_CATALOG.filter(r => r.on_exported)
             .map(r => "<option value=\"" + trainEsc(r.kind) + "\""
-                + (r.kind === "argmax" ? " selected" : "") + ">" + trainEsc(r.label) + "</option>").join("");
+                + (r.kind === "deployed" ? " selected" : "") + ">" + trainEsc(r.label) + "</option>").join("");
     }
     const ir = trainEl("detail-ir-precision");
     if (ir) {
@@ -25472,7 +25463,7 @@ function renderDetailEvaluationOptions(modelId) {
 }
 
 function detailSelectedRule() {
-    const kind = (trainEl("detail-rule") || {}).value || "argmax";
+    const kind = (trainEl("detail-rule") || {}).value || "fixed";
     const spec = ruleKindInfo(kind);
     if (!spec || spec.param == null) return { kind: kind };
     const v = parseFloat((trainEl("detail-rule-param") || {}).value);
@@ -25480,7 +25471,7 @@ function detailSelectedRule() {
 }
 
 function updateDetailRuleControls() {
-    const spec = ruleKindInfo((trainEl("detail-rule") || {}).value || "argmax");
+    const spec = ruleKindInfo((trainEl("detail-rule") || {}).value || "fixed");
     const inp = trainEl("detail-rule-param");
     if (inp && spec) {
         inp.hidden = spec.param == null;

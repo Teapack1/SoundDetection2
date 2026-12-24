@@ -1175,7 +1175,7 @@ def evaluate_exported_run(
     from sed.runtime.manifest import resolve_model_path
     from sed.train.registry import load_manifest, save_manifest
 
-    rule = rule or TestRule("argmax")
+    rule = rule or TestRule("deployed")
     if rule.kind not in EXPORTED_RULE_KINDS:
         raise ValueError(
             f"rule {rule.id} cannot score an exported IR: {rule.kind} fits thresholds on "
@@ -1339,7 +1339,7 @@ def decide_ir_precision(
     model_dir = layout.model_dir(model_id)
     tolerance = float(cfg.training.int8_max_regression if tolerance is None else tolerance)
     budget = float(cfg.training.calibrate_per_1000 if budget_per_1000 is None else budget_per_1000)
-    rule = rule or TestRule("argmax")
+    rule = rule or TestRule("fixed", cfg.training.auto_test_threshold)
 
     scores: dict[str, float | None] = {}
     for precision in ("fp16", "int8"):
@@ -1575,8 +1575,8 @@ def audit_augmented(
 ) -> dict:
     """Score every derived (augmented) clip with a trained model.
 
-    Each clip is judged by the classifier alone, as in the frozen test: it counts
-    as recognized when its strongest class equals the model class
+    Each clip is judged with the same unsmoothed runtime gates as the frozen
+    test: a clip counts as recognized when the decision equals the model class
     its bucket is assigned to (per the dataset selection rules; falling back to
     the raw label when that already is a model class). The report tells which
     recipes / mask-score ranges produce material the model can actually use —
@@ -1641,7 +1641,20 @@ def audit_augmented(
         )
         scored_with = Path(ckpt_path).name
 
-    _, decisions = _closed_set_decisions(probs, classes)
+    thresholds = _configured_thresholds(run_cfg, classes)
+    negative_classes = _negative_role_classes(run_cfg, classes)
+    if negative_classes:
+        _, decisions = _runtime_decisions(
+            probs,
+            classes,
+            thresholds,
+            negative_max=run_cfg.inference.negative_max,
+            margin_to_second_best=run_cfg.inference.margin_to_second_best,
+            trigger_classes=_firing_classes(run_cfg, classes),
+            negative_classes=negative_classes,
+        )
+    else:
+        _, decisions = _closed_set_decisions(probs, classes)
 
     seen_paths = _training_paths_for_model(model_dir)
     per_clip: dict[str, dict] = {}

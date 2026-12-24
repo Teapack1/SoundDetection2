@@ -3345,7 +3345,7 @@ def make_handler(
             raw_rule_id = str(body.get("rule_id") or "").strip()
             if not raw_rule_id:
                 # Compatibility with the first Frozen-tab endpoint contract.
-                decision_rule = str(body.get("decision_rule") or "argmax").strip().lower()
+                decision_rule = str(body.get("decision_rule") or "fixed").strip().lower()
                 try:
                     threshold = float(body.get("threshold", 0.90))
                     rule = TestRule(decision_rule, threshold if decision_rule == "fixed" else None)
@@ -3642,7 +3642,7 @@ def make_handler(
         _TRAIN_FLOAT = ("lr_backbone", "lr_head", "weight_decay", "head_dropout",
                         "focal_gamma_pos", "focal_gamma_neg", "lr_layer_decay",
                         "ssl_ema_decay", "mixup_alpha", "calibrate_per_1000",
-                        "int8_max_regression")
+                        "auto_test_threshold", "int8_max_regression")
         _TRAIN_STR = (
             "precision", "loss", "train_depth", "fine_tune_policy",
             "pretraining_objective", "class_balance", "calibrate_negsrc",
@@ -6258,12 +6258,13 @@ def make_handler(
                 return
             from sed.train.eval import TestRule, evaluate_run_under_rule
 
-            # Default rule = the classifier alone, with no threshold.
+            # Default rule = the shared 0.90 confidence gate, i.e. what the UI
+            # offers first and what makes runs comparable.
             raw = body.get("rule")
-            raw = raw if isinstance(raw, dict) else {"kind": "argmax"}
+            raw = raw if isinstance(raw, dict) else {"kind": "fixed"}
             try:
                 rule = TestRule(
-                    str(raw.get("kind") or "argmax").strip(),
+                    str(raw.get("kind") or "fixed").strip(),
                     None if raw.get("param") in (None, "") else float(raw["param"]),
                 )
             except (TypeError, ValueError) as exc:
@@ -6307,7 +6308,7 @@ def make_handler(
             from sed.train.eval import EXPORTED_RULE_KINDS, TestRule, evaluate_exported_run
             raw_rule = body.get("rule") or {}
             try:
-                kind = str(raw_rule.get("kind") or "argmax")
+                kind = str(raw_rule.get("kind") or "deployed")
                 if kind not in EXPORTED_RULE_KINDS:
                     raise ValueError(
                         f"rule {kind} cannot score an exported IR "
@@ -6651,7 +6652,7 @@ def make_handler(
             raw_ir_rule = body.get("exported_rule") or {}
             try:
                 from sed.train.test_rules import EXPORTED_RULE_KINDS, TestRule
-                ir_kind = str((raw_ir_rule or {}).get("kind") or "argmax")
+                ir_kind = str((raw_ir_rule or {}).get("kind") or "deployed")
                 if ir_kind not in EXPORTED_RULE_KINDS:
                     raise ValueError(
                         f"rule {ir_kind} cannot score an exported IR "
@@ -6721,7 +6722,7 @@ def make_handler(
                 return
 
             # Frozen-test decision rules to score, e.g.
-            # [{"kind": "argmax"}, {"kind": "fixed", "param": 0.9}].
+            # [{"kind": "fixed", "param": 0.9}, {"kind": "argmax"}].
             raw_rules = body.get("rules")
             if raw_rules is not None and not isinstance(raw_rules, list):
                 self._send_json({"ok": False, "error": "rules must be an array"}, status=400)

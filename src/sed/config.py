@@ -1252,14 +1252,16 @@ class TrainingCfg(BaseModel):
     num_workers: int = 4
     precision: str = "16-mixed"
     auto_export: bool = True
-    # How the frozen test is read when training finishes, as rule ids (the same
-    # ids Batch evaluate writes). Unset with `auto_test` on means "argmax": the
-    # strongest class wins, so a test measures the classifier and not a
-    # threshold. Rules with a threshold ("fixed@0.90", "deployed", …) simulate a
-    # live setting and have to be asked for. Empty = no scoring.
+    # Which frozen-test decision rules to score when training finishes, as rule
+    # ids ("fixed@0.90", "argmax", "deployed", …) — the same ids Batch evaluate
+    # writes, so a fresh run lands in the same runs-table columns as a re-scored
+    # one and needs no separate evaluation to be comparable. Empty = no scoring.
+    # `auto_test` / `auto_test_threshold` below are the pre-rule spelling of the
+    # same intent, kept so older config.toml files keep working; when
+    # `auto_test_rules` is unset they are what `resolved_auto_test_rules()`
+    # derives from.
     auto_test_rules: list[str] | None = None
     auto_test: bool = True
-    # Unused. Older config.toml files contain it.
     auto_test_threshold: float = 0.90
     # Optional: fit per-class trigger thresholds on the run's val split after
     # training and SAVE them into the bundle. That saved layer is what the
@@ -1525,12 +1527,17 @@ class TrainingCfg(BaseModel):
     def resolved_auto_test_rules(self) -> list[str]:
         """Frozen-test rule ids to score when training finishes.
 
-        `auto_test_rules` when it is set, otherwise the classifier alone
-        (strongest class, no threshold), or nothing when `auto_test` is off.
+        `auto_test_rules` when it is set; otherwise the pre-rule keys say the
+        same thing in the old spelling: no auto-test at all, the run's own
+        (calibrated) decision layer, or one shared fixed confidence.
         """
         if self.auto_test_rules is not None:
             return list(self.auto_test_rules)
-        return ["argmax"] if self.auto_test else []
+        if not self.auto_test:
+            return []
+        if self.calibrate_thresholds:
+            return ["deployed"]
+        return [f"fixed@{self.auto_test_threshold:.2f}"]
 
 
 class AugmentationCombination(BaseModel):
@@ -2679,7 +2686,7 @@ specaugment_enabled = false
 precision = "16-mixed"
 auto_export = true
 # Frozen-test rules scored after training — same ids Batch evaluate writes.
-auto_test_rules = ["argmax"] # strongest class wins, no threshold
+auto_test_rules = ["fixed@0.90"]
 [inference]
 # Live on the edge device: decision settings here override the deployed model
 # bundle. Keys you leave out keep the bundle's trained/calibrated values, except

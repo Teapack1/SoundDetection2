@@ -533,19 +533,22 @@ target_classes = ["cling_a", "cling_b", "cling_c"]
 @pytest.mark.parametrize(
     ("overrides", "expected"),
     [
-        # Nothing set: the classifier alone, with no threshold.
-        ({}, ["argmax"]),
+        # Nothing set: score the shared benchmark rule.
+        ({}, ["fixed@0.90"]),
+        # Pre-rule spellings still mean what they always meant.
         ({"auto_test": False}, []),
-        # Threshold settings are for live use; they never change how a test reads.
-        ({"auto_test_threshold": 0.8}, ["argmax"]),
-        ({"calibrate_thresholds": True}, ["argmax"]),
-        # An explicit list wins.
-        ({"auto_test_rules": ["fixed@0.80"], "auto_test": False}, ["fixed@0.80"]),
+        ({"auto_test_threshold": 0.8}, ["fixed@0.80"]),
+        # Calibration on ⇒ the bundle's own (calibrated) decision layer.
+        ({"calibrate_thresholds": True}, ["deployed"]),
+        # An explicit list wins over every legacy key.
+        ({"auto_test_rules": ["argmax"], "auto_test": False}, ["argmax"]),
         # "no rules" is a real answer, not "fall back to the default".
         ({"auto_test_rules": []}, []),
     ],
 )
-def test_tests_score_the_classifier_alone_unless_a_rule_is_asked_for(overrides, expected):
+def test_resolved_auto_test_rules_bridges_the_pre_rule_config_keys(overrides, expected):
+    """Older config.toml files say the same thing in the old spelling; they must
+    keep scoring what they always did rather than silently stopping."""
     from sed.config import TrainingCfg
 
     assert TrainingCfg(**overrides).resolved_auto_test_rules() == expected

@@ -3900,6 +3900,7 @@ def test_library_tab_renders_dataset_designer_controls(tmp_path):
         "train-specaugment_time_mask",
         "train-auto_export",
         "train-auto_test",
+        "train-auto_test_threshold",
         "train-export_target",
         "train-export_verify_int8",
         "train-int8_max_regression",
@@ -7508,7 +7509,7 @@ def test_train_config_reports_presets_and_after_training_gating(tmp_path, monkey
         assert after["batchnorm_recalibration_supported"] is True
         # Resolved rule ids, so the form shows what the next run will score
         # even for a config.toml written before the rule system.
-        assert d["training"]["auto_test_rules"] == ["argmax"]
+        assert d["training"]["auto_test_rules"] == ["fixed@0.90"]
         assert d["training"]["calibrate_thresholds"] is False
         assert d["fine_tune_options"]["n_stages"] == 5
         assert d["fine_tune_options"]["has_transfer_weights"] is True
