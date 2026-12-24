@@ -88,6 +88,7 @@ def main():
             sf.write(f"{folder}/n{i}.wav", 0.01 * rng.standard_normal(17640).astype(np.float32), 44100)
         files, _ = lc.unseen_files([Path(folder)], set(), set())
         joined, info = lc.make_bed(files, RATE, 20, rng)
+        assert abs(lc.make_bed(files, RATE, 20, rng, dbfs=-64)[1]["rms dbfs"] + 64) < 0.5
     level = [np.sqrt(np.mean(joined[i:i + 2400] ** 2)) for i in range(4800, len(joined) - 4800, 2400)]
     print("joined noise", info, "level spread dB", round(20 * float(np.log10(max(level) / min(level))), 1))
     assert max(level) < 1.6 * min(level)

@@ -186,10 +186,12 @@ def unseen_files(sources: list[Path], names: set[str], sessions: set[str]) -> tu
     return fresh, len(found) - len(fresh)
 
 
-def make_bed(files: list[Path], rate: int, seconds: float, rng) -> tuple[np.ndarray, dict]:
+def make_bed(files: list[Path], rate: int, seconds: float, rng, dbfs: float | None = None) -> tuple[np.ndarray, dict]:
     """Recordings joined with long equal-power crossfades. Audio is never repeated.
 
     Nearly half of a short clip fades, so that a join isn't an onset of its own.
+    ``dbfs`` brings every recording to that RMS level, for noise that was
+    recorded with another gain than the clinks.
     """
     n = int(seconds * rate)
     bed, at, used, lengths = np.zeros(n + rate, np.float32), 0, 0, []
@@ -198,6 +200,11 @@ def make_bed(files: list[Path], rate: int, seconds: float, rng) -> tuple[np.ndar
         if at >= n:
             break
         wave, _ = load_mono(files[i], rate)
+        if dbfs is not None:
+            rms = float(np.sqrt(np.mean(wave ** 2)))
+            if rms <= 0.0:
+                continue
+            wave = wave * (10 ** (dbfs / 20) / rms)
         previous, fade = fade, int(min(0.45 * len(wave), 0.25 * rate))
         at = max(0, at - min(previous, fade))
         wave = faded(wave, fade)[: len(bed) - at]
@@ -206,7 +213,8 @@ def make_bed(files: list[Path], rate: int, seconds: float, rng) -> tuple[np.ndar
         at += len(wave)
         used += 1
     end = min(at, n)
-    return bed[:end], {"files": used, "seconds": round(end / rate, 1),
+    level = 20 * np.log10(np.sqrt(np.mean(bed[:end] ** 2)) + 1e-12) if end else float("-inf")
+    return bed[:end], {"files": used, "rms dbfs": round(float(level), 1), "seconds": round(end / rate, 1),
                        "median_file_s": round(float(np.median(lengths)), 2) if lengths else 0.0}
 
 
@@ -431,6 +439,7 @@ def main() -> None:
     ap.add_argument("--background", type=Path, nargs="+", required=True)
     ap.add_argument("--impacts", type=Path, nargs="*", default=[], help="sounds that are not a glass")
     ap.add_argument("--minutes", type=float, default=30.0, help="longest background to use")
+    ap.add_argument("--bed-dbfs", type=float, help="bring every background recording to this RMS level")
     ap.add_argument("--levels", type=float, nargs="*", default=[0, -10, -20])
     ap.add_argument("--gaps", type=float, nargs="*", default=[150, 300, 600])
     ap.add_argument("--thresholds", type=float, nargs="*", default=[0.5, 0.7, 0.8, 0.9, 0.95])
@@ -452,7 +461,7 @@ def main() -> None:
     rng = np.random.default_rng(args.seed)
     seen, sessions = seen_in_training(model_dir)
     files, left_out = unseen_files(args.background, seen, sessions)
-    bed, bed_info = make_bed(files, rate, args.minutes * 60, rng)
+    bed, bed_info = make_bed(files, rate, args.minutes * 60, rng, args.bed_dbfs)
     if len(bed) < 60 * rate:
         ap.error(f"only {len(bed) / rate:.0f} s of unseen background; at least 60 s is needed")
     tests = test_files(args.test_csv or layout.dataset_dir / "test.csv",
