@@ -50,7 +50,6 @@ auto_test = true
 [inference]
 inference_channels = [0]
 multi_mic_mode = "max" # max | mean | single
-smoothing_enabled = true
 default_threshold = 0.9
 margin_to_second_best = 0.08
 negative_max = 0.5

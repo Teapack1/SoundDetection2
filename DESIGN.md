@@ -95,12 +95,13 @@ metadata, not a class.
 ## Runtime
 
 ```text
-capture → ring buffer → onset detector (StreamingSuperflux) → onset-aligned
-window → resample → features → OpenVINO → per-mic pooling → arbiter → ZMQ/ArtNet
+capture → ring buffer → newest window every hop_ms → resample → features
+→ OpenVINO → per-mic pooling → arbiter → ZMQ/ArtNet
 ```
 
-Onset-gated mode scores one window per merged onset; the gate therefore caps
-recall (see `docs/proposals.md`). Multi-mic pooling: `best` (default for
+Every window is classified; there is no onset detection (decided 2026-12-24).
+`onset_gating_enabled = true` scores one window per merged onset instead; the
+gate then caps recall (see `docs/proposals.md`). Multi-mic pooling: `best` (default for
 separated zones), `max`, `mean`, `single`.
 
 ## Avoided

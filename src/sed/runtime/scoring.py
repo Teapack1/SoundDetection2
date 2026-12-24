@@ -12,7 +12,7 @@ This module owns the two halves that must not diverge:
   * `WindowScorer` — one multichannel window to a pooled per-class probability
     (resample, features, backend, mic pooling). Owns no clock and no device, so
     it works identically on a live ring buffer and on a file.
-  * `build_arbiter` — the single place the onset-gating override is applied.
+  * `build_arbiter` — the single place the trigger mode becomes a decision rule.
 
 Anything that wants to reproduce production behaviour builds these rather than
 re-implementing the chain.
@@ -29,7 +29,7 @@ import numpy as np
 from sed.audio.features import window_sample_count
 from sed.audio.resample import resample_audio
 from sed.config import Config
-from sed.runtime.smooth import TriggerArbiter
+from sed.runtime.smooth import ContinuousArbiter, TriggerArbiter
 from sed.train.objective import logits_to_probabilities
 
 log = logging.getLogger(__name__)
@@ -84,15 +84,15 @@ def build_arbiter(
     *,
     thresholds: dict[str, float] | None = None,
     trigger_classes: list[str] | None = None,
-) -> TriggerArbiter:
-    """The production arbiter, including the onset-gating override.
+) -> ContinuousArbiter | TriggerArbiter:
+    """The production arbiter for the configured trigger mode.
 
-    With onset gating on, each transient is scored on its own onset-centred
-    window, so the temporal-consensus machinery (median / EMA / N-of-N) does not
-    apply and is switched off. Reproducing production without this override
-    measures a system that is not deployed.
+    Continuous classification (the default) follows each sound through the
+    overlapping windows it appears in. With onset gating on, each transient is
+    scored once on its own window, so there is no run of windows to follow and
+    every window is decided on the spot. Reproducing production with the other
+    rule measures a system that is not deployed.
     """
-    onset_gating = bool(cfg.inference.onset_gating_enabled)
     roles = cfg.class_roles(classes)
     negative_classes = {cls for cls, role in roles.items() if role == "negative"}
     # Suppressor classes never fire. When the caller has not narrowed the
@@ -102,16 +102,35 @@ def build_arbiter(
         firing = [cls for cls, role in roles.items() if role == "target"]
         if len(firing) != len([c for c in classes if c not in negative_classes]):
             trigger_classes = firing
+    thresholds = thresholds if thresholds is not None else cfg.effective_thresholds(classes)
+    if not cfg.inference.onset_gating_enabled:
+        return ContinuousArbiter(
+            classes=classes,
+            thresholds=thresholds,
+            default_threshold=cfg.inference.default_threshold,
+            release=cfg.inference.hysteresis_low,
+            consecutive_windows=cfg.inference.consecutive_frames,
+            # The first sound stays in the windows for one window length.
+            refractory_ms=max(
+                float(cfg.inference.trigger_refractory_ms),
+                float(cfg.features.window_seconds) * 1000.0,
+            ),
+            negative_classes=negative_classes,
+            margin_to_second_best=cfg.inference.margin_to_second_best,
+            trigger_classes=set(trigger_classes) if trigger_classes is not None else None,
+            vetoes=cfg.class_vetoes(classes),
+            independent_targets=cfg.inference.independent_targets,
+        )
     return TriggerArbiter(
         classes=classes,
-        thresholds=thresholds if thresholds is not None else cfg.effective_thresholds(classes),
+        thresholds=thresholds,
         smoothers_cfg={
             "median_window": cfg.inference.smoothing_median_window,
             "ema_alpha": cfg.inference.smoothing_ema_alpha,
             "default_threshold": cfg.inference.default_threshold,
             "hysteresis_low": cfg.inference.hysteresis_low,
-            "consecutive_frames": 1 if onset_gating else cfg.inference.consecutive_frames,
-            "smoothing_enabled": False if onset_gating else cfg.inference.smoothing_enabled,
+            "consecutive_frames": 1,
+            "smoothing_enabled": False,
         },
         negative_classes=negative_classes,
         margin_to_second_best=cfg.inference.margin_to_second_best,

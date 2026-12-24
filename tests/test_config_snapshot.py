@@ -157,8 +157,8 @@ def test_project_kind_round_trips(tmp_path, monkeypatch):
 
 
 def test_inference_load_keeps_model_shape_frozen_but_tunes_decisions_on_edge(tmp_path, monkeypatch):
-    """Model shape ([features]/[model]/hop_ms) always comes from the frozen
-    snapshot, while decision/calibration keys the operator explicitly sets in
+    """Model shape ([features]/[model]) always comes from the frozen snapshot,
+    how often to score (hop_ms) always from the edge config.toml, while decision/calibration keys the operator explicitly sets in
     the edge config.toml override the bundle — production tuning happens on
     the deployed device."""
     from sed import config as cfg_mod
@@ -182,7 +182,7 @@ def test_inference_load_keeps_model_shape_frozen_but_tunes_decisions_on_edge(tmp
 [features]
 n_mels = 128
 [inference]
-hop_ms = 999
+hop_ms = 40
 consecutive_frames = 9
 min_dbfs = -45
 smoothing_enabled = false
@@ -191,7 +191,7 @@ smoothing_enabled = false
     cfg = load_config_for_inference(project_id)
     # Model shape stays frozen — a 128-mel input would crash the model.
     assert cfg.features.n_mels == 64
-    assert cfg.inference.hop_ms == 250
+    assert cfg.inference.hop_ms == 40
     # Explicit edge decision keys win.
     assert cfg.inference.consecutive_frames == 9
     assert cfg.inference.min_dbfs == -45
@@ -287,7 +287,8 @@ def test_project_template_lists_negative_as_editable_class(tmp_path, monkeypatch
     assert "specaugment_enabled = false" in text
     assert "fmax = 15000" not in text
     assert "hop_ms = 300" not in text
-    assert "smoothing_enabled = true" in text
+    assert "onset_gating_enabled = false" in text
+    assert "smoothing_enabled" not in text
     assert "inference_channels = [0]" in text
     # Read from the schema rather than pinned, so a default change updates the
     # template and this test together instead of failing after the fact.
@@ -314,9 +315,10 @@ def test_project_template_lists_negative_as_editable_class(tmp_path, monkeypatch
     assert cfg.training.specaugment_enabled is False
     assert cfg.training.class_balance == "off"
     assert cfg.features.fmax == 15000
-    assert cfg.inference.hop_ms == 300
+    assert cfg.inference.hop_ms == 50
+    assert cfg.inference.onset_gating_enabled is False
+    assert cfg.trigger_mode_problem() is None
     assert cfg.inference.inference_channels == [0]
-    assert cfg.inference.smoothing_enabled is True
     assert cfg.inference.min_dbfs is None
     assert cfg.audio.record_sample_rate == 48000
     assert cfg.onset.min_flux_db == -80
@@ -635,7 +637,8 @@ verbose = "info"
     assert cfg.model.sample_rate == 32000
     # Tunable knobs (thresholds) still overlay from runtime_settings.
     assert cfg.thresholds["cheers_loud"] == 0.77
-    assert cfg.inference.hop_ms == 200
+    # How often to score is an edge setting: an older bundle's step is ignored.
+    assert cfg.inference.hop_ms == 50
     assert cfg.inference.default_threshold == 0.9
     assert cfg.inference.consecutive_frames == 3
     assert cfg.inference.smoothing_ema_alpha == base.inference.smoothing_ema_alpha

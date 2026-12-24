@@ -438,11 +438,12 @@ def test_startup_lines_and_heartbeat_are_compact(tmp_path, monkeypatch):
         "amplitude_gate": False,
         "min_dbfs": -45.0,
         "amplitude_skipped": 9,
+        "windows_skipped": 2,
     })
     heartbeat = _format_heartbeat(runtime)
     assert heartbeat == (
         "HEARTBEAT windows=123 detections=4 peak=-10.5dBFS "
-        "rms=-28.2dBFS audio_floor=clear below_floor=9"
+        "rms=-28.2dBFS audio_floor=clear below_floor=9 missed_windows=2"
     )
     assert "triggers" not in heartbeat
     assert "gated" not in heartbeat

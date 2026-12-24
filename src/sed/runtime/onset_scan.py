@@ -1,17 +1,18 @@
 """Measure the onset gate on recorded audio.
 
-Production with ``[inference] onset_gating_enabled`` scores exactly one window
-per onset the detector emits, so **the onset detector is a hard ceiling on
-system recall** — a clink it misses is one the model never sees. False alarms
-are counted per 1000 scored windows (onset clips), so this module reports how
-busy the gate is (scored windows per minute) rather than converting to a rate
-per hour. It runs just the gate (no model, no annotation) over recorded audio
-and reports the onset counts plus the flux distribution
-against the configured trigger threshold so ``[onset] mad_k`` / ``min_flux_db``
-can be tuned against evidence rather than guessed.
+Inference with ``[inference] onset_gating_enabled = true`` (off by default)
+scores exactly one window per onset the detector emits, so in that mode **the
+onset detector is a hard ceiling on system recall** — a clink it misses is one
+the model never sees. False alarms are counted per 1000 scored windows (onset
+clips), so this module reports how busy the gate is (scored windows per minute)
+rather than converting to a rate per hour. It runs just the gate (no model, no
+annotation) over recorded audio and reports the onset counts plus the flux
+distribution against the configured trigger threshold so ``[onset] mad_k`` /
+``min_flux_db`` can be tuned against evidence rather than guessed.
 
-It reuses the production detector and merge rule (`StreamingSuperflux` +
-`OnsetMerger`), so what it counts is what the runtime would have scored.
+It reuses the runtime's detector and merge rule (`StreamingSuperflux` +
+`OnsetMerger`), so what it counts is what onset-gated inference would have
+scored.
 """
 
 from __future__ import annotations

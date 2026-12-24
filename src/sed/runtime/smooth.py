@@ -1,6 +1,14 @@
-"""Confidence-stream smoothing and decision logic.
+"""Decision logic: class probabilities in, triggers out.
 
-Per-class smoothing chain:
+Two arbiters, one per trigger mode:
+
+  * `ContinuousArbiter` (default) — every overlapping window is scored, with no
+    onset detection. A sound appears in many windows in a row, so a class fires
+    once after N windows in a row and re-arms once the sound has left.
+  * `TriggerArbiter` — one decision per window. Used with onset gating, where
+    each detected transient is scored once, and by offline comparisons.
+
+`TriggerArbiter` can also run a per-class smoothing chain (no live mode uses it):
     median(window) → EMA(α) → threshold + hysteresis + N-of-N consensus
 
 Why all of this:
@@ -120,6 +128,28 @@ class ClassSmoother:
         self._above_count = 0
 
 
+def window_winner(
+    probs: dict[str, float],
+    classes: list[str],
+    negative_classes: set[str],
+    margin: float,
+) -> str | None:
+    """The class that wins this window, or None if the margin is too small.
+
+    Every class competes except role="negative" ones — including suppressors,
+    which cannot fire but can still win and block, see the module docstring.
+    Excluding a suppressor would just hand the window to the strongest firing
+    class while the model was saying "cutlery".
+    """
+    competing = {c: probs.get(c, 0.0) for c in classes if c not in negative_classes}
+    if not competing:
+        return None
+    ranked = sorted(competing.values(), reverse=True)
+    if len(ranked) > 1 and ranked[0] - ranked[1] < margin:
+        return None
+    return max(competing, key=competing.get)
+
+
 class TriggerArbiter:
     """Decide at each step which (if any) class fires.
 
@@ -190,21 +220,9 @@ class TriggerArbiter:
             if smoothed.get(cls, 0.0) > ceiling:
                 return None
 
-        # Every class competes except role="negative" ones — including
-        # suppressors, which cannot fire but can still win and block, see the
-        # module docstring. Excluding a suppressor would just hand the window
-        # to the strongest firing class while the model was saying "cutlery".
-        positive_smoothed = {
-            c: smoothed[c] for c in self.classes if c not in self.negative_classes
-        }
-        if not positive_smoothed:
-            return None
-        winner = max(positive_smoothed, key=positive_smoothed.get)
-        winner_score = positive_smoothed[winner]
-
-        # Margin requirement vs runner-up
-        runner_up = sorted(positive_smoothed.values(), reverse=True)
-        if len(runner_up) > 1 and winner_score - runner_up[1] < self.margin:
+        # Winner across the non-negative classes, with the margin requirement.
+        winner = window_winner(smoothed, self.classes, self.negative_classes, self.margin)
+        if winner is None:
             return None
 
         # A suppressor won the window: abstain rather than firing the runner-up.
@@ -218,4 +236,141 @@ class TriggerArbiter:
         # All gates passed — fire and consume the winner's readiness
         self.smoothers[winner].consume_fire()
         self._last_fire_ts = now
-        return TriggerEvent(class_name=winner, confidence=winner_score, timestamp=now)
+        return TriggerEvent(class_name=winner, confidence=smoothed[winner], timestamp=now)
+
+    def step_all(self, probs: dict[str, float], now: float | None = None) -> list[TriggerEvent]:
+        """`step` as a list, the interface the live loop uses for both arbiters."""
+        event = self.step(probs, now=now)
+        return [] if event is None else [event]
+
+
+class SoundRun:
+    """Follow one class through overlapping windows, so one sound fires once.
+
+    A 0.2 s clink stays inside a 0.4 s window for several 50 ms steps. The run
+    opens after `consecutive` windows in a row that pass every gate, fires once,
+    and stays closed to new triggers until the score has been at or below
+    `release` for as many windows in a row. One window that dips in the middle of a
+    ring therefore neither ends the run nor causes a second trigger.
+    """
+
+    def __init__(self, threshold: float, release: float, consecutive: int):
+        self.threshold = float(threshold)
+        # A release level above the threshold would re-arm during the sound.
+        self.release = min(float(release), self.threshold)
+        self.consecutive = max(1, int(consecutive))
+        self._passed = 0
+        self._quiet = 0
+        self._armed = True
+
+    def update(self, score: float, passes_gates: bool) -> bool:
+        """Advance by one window; True when this class is ready to fire."""
+        self._passed = self._passed + 1 if passes_gates and score >= self.threshold else 0
+        self._quiet = self._quiet + 1 if score <= self.release else 0
+        if self._quiet >= self.consecutive:
+            self._armed = True
+        return self._armed and self._passed >= self.consecutive
+
+    def consume_fire(self) -> None:
+        self._armed = False
+
+    def reset(self) -> None:
+        self._passed = 0
+        self._quiet = 0
+        self._armed = True
+
+
+class ContinuousArbiter:
+    """Decide on a stream of overlapping windows, with no onset detection.
+
+    A window counts for a class when no `vetoes` class is above its ceiling, the
+    class wins the window (see `window_winner`) and its score reaches its
+    threshold. `consecutive_windows` such windows in a row fire it (`SoundRun`).
+
+    After a trigger, other classes wait `refractory_ms`. The caller passes at
+    least the window length: until then the windows still contain the first
+    sound, and as it slides through them the model may name it differently.
+    Another glass struck meanwhile is delayed rather than dropped, because the
+    windows that follow still contain it. Only a strike that comes closer than
+    the detection delay itself (about `consecutive_windows` steps) can be lost.
+
+    With `independent_targets`, firing classes do not compete with each other
+    and do not wait for each other, so two glasses can fire on the same moment.
+    Suppressors still compete with every target. Only meaningful for models that
+    score each class separately (sigmoid outputs).
+    """
+
+    def __init__(
+        self,
+        classes: list[str],
+        thresholds: dict[str, float],
+        *,
+        default_threshold: float,
+        release: float,
+        consecutive_windows: int,
+        refractory_ms: float,
+        negative_classes: set[str] | None = None,
+        margin_to_second_best: float = 0.0,
+        trigger_classes: set[str] | None = None,
+        vetoes: dict[str, float] | None = None,
+        independent_targets: bool = False,
+    ):
+        self.classes = list(classes)
+        self.negative_classes = set(negative_classes or ())
+        self.trigger_classes = set(
+            trigger_classes if trigger_classes is not None
+            else (c for c in self.classes if c not in self.negative_classes)
+        )
+        self.margin = float(margin_to_second_best)
+        self.vetoes = dict(vetoes or {})
+        self.refractory_s = float(refractory_ms) / 1000.0
+        self.independent_targets = bool(independent_targets)
+        # Named like TriggerArbiter's per-class state: the live display reads
+        # each class's threshold from here.
+        self.smoothers: dict[str, SoundRun] = {
+            cls: SoundRun(thresholds.get(cls, default_threshold), release, consecutive_windows)
+            for cls in self.classes
+        }
+        self.last_smoothed: dict[str, float] = {}
+        self._last_fire_ts = float("-inf")
+
+    def _passing_classes(self, probs: dict[str, float]) -> set[str]:
+        """Firing classes that pass the veto and competition gates in this window."""
+        if any(probs.get(cls, 0.0) > ceiling for cls, ceiling in self.vetoes.items()):
+            return set()
+        if not self.independent_targets:
+            winner = window_winner(probs, self.classes, self.negative_classes, self.margin)
+            return {winner} & self.trigger_classes if winner is not None else set()
+        passing = set()
+        for cls in self.trigger_classes:
+            other_targets = self.trigger_classes - {cls}
+            rivals = [c for c in self.classes if c not in other_targets]
+            if window_winner(probs, rivals, self.negative_classes, self.margin) == cls:
+                passing.add(cls)
+        return passing
+
+    def step_all(self, probs: dict[str, float], now: float | None = None) -> list[TriggerEvent]:
+        """Advance by one window and return the triggers it causes."""
+        now = now if now is not None else time.monotonic()
+        scores = {cls: float(probs.get(cls, 0.0)) for cls in self.classes}
+        self.last_smoothed = dict(scores)
+        passing = self._passing_classes(scores)
+        # Every class advances on every window, also while others wait, so a
+        # second sound is ready the moment the wait ends.
+        ready = [
+            cls for cls in self.classes
+            if self.smoothers[cls].update(scores[cls], cls in passing)
+        ]
+        if not self.independent_targets and now - self._last_fire_ts < self.refractory_s:
+            return []
+        events = []
+        for cls in ready:
+            self.smoothers[cls].consume_fire()
+            self._last_fire_ts = now
+            events.append(TriggerEvent(class_name=cls, confidence=scores[cls], timestamp=now))
+        return events
+
+    def reset(self) -> None:
+        """Forget the current sounds, after a break in the audio."""
+        for run in self.smoothers.values():
+            run.reset()

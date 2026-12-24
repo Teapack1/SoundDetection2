@@ -2151,6 +2151,10 @@ def _threshold_sources(project_id: str, cfg: Config) -> list:
         return []
 
 
+# Marks warnings the page hides while the onset trigger is selected.
+CONTINUOUS_MODE_PREFIX = "Continuous mode: "
+
+
 def _decision_warnings(cfg: Config, sources: list) -> list[str]:
     """Problems with the decision settings, shown above the inference controls.
 
@@ -2158,9 +2162,16 @@ def _decision_warnings(cfg: Config, sources: list) -> list[str]:
     so the UI says before Start what the CLI would say after it.
     """
     out: list[str] = []
-    problem = cfg.inference.trigger_mode_problem()
+    # Checked for continuous mode whatever the saved mode is: the page shows
+    # these only while its Continuous / Onset toggle is on Continuous.
+    continuous = cfg.model_copy(deep=True)
+    continuous.inference.onset_gating_enabled = False
+    problem = continuous.trigger_mode_problem()
+    warning = continuous.trigger_mode_warning()
     if problem is not None:
-        out.append(f"Inference will refuse to start: {problem}")
+        out.append(f"{CONTINUOUS_MODE_PREFIX}inference will refuse to start: {problem}")
+    elif warning is not None:
+        out.append(f"{CONTINUOUS_MODE_PREFIX}{warning}")
     for t in sources:
         if not t.overrides_calibration:
             continue
@@ -2272,7 +2283,6 @@ def _inference_settings_payload(
             "hop_ms": runtime_cfg.inference.hop_ms,
             "window_seconds": runtime_cfg.features.window_seconds,
             "negative_max": runtime_cfg.inference.negative_max,
-            "smoothing_enabled": runtime_cfg.inference.smoothing_enabled,
             "consecutive_frames": runtime_cfg.inference.consecutive_frames,
         },
         "audio": {

@@ -23,6 +23,7 @@ from sed.config import Config, ProjectLayout
 from sed.runtime.health import RuntimeHealth
 from sed.runtime.infer import RealtimeInference, RuntimeDetection
 from sed.runtime.mining import BackgroundMiner, DetectionMiner
+from sed.runtime.scoring import build_arbiter
 from sed.runtime.smooth import TriggerEvent
 
 
@@ -34,12 +35,16 @@ def _bare_runtime(**overrides) -> RealtimeInference:
     rt._consecutive_errors = 0
     rt._stop = threading.Event()
     rt._thread = None
+    rt._max_backlog_hops = 5
+    rt._skip_warned_ts = float("-inf")
     rt.stats = {
         "loop_heartbeat": None,
         "loop_errors": 0,
         "output_errors": 0,
         "last_loop_error": None,
         "last_window_ts": None,
+        "windows_skipped": 0,
+        "infer_ms_avg": 0.0,
     }
     for key, value in overrides.items():
         setattr(rt, key, value)
@@ -130,13 +135,16 @@ def test_a_crash_outside_window_scoring_is_recorded():
 
 
 class _OneShotArbiter:
-    def __init__(self, cls: str):
-        self.cls = cls
+    def __init__(self, *classes: str):
+        self.classes = classes
         self.last_smoothed: dict[str, float] = {}
 
-    def step(self, probs):
+    def step_all(self, probs):
         self.last_smoothed = dict(probs)
-        return TriggerEvent(class_name=self.cls, confidence=probs[self.cls], timestamp=1.0)
+        return [
+            TriggerEvent(class_name=cls, confidence=probs[cls], timestamp=1.0)
+            for cls in self.classes
+        ]
 
 
 def test_failing_mining_callback_does_not_block_the_trigger():
@@ -174,6 +182,143 @@ def test_failing_mining_callback_does_not_block_the_trigger():
     assert fired[0].mined_path is None
     assert rt.stats["output_errors"] == 1
     assert rt.stats["triggers"] == 1
+
+
+def test_two_sounds_in_one_window_both_reach_the_trigger():
+    fired: list[TriggerEvent] = []
+    rt = _bare_runtime(
+        classes=["_negative", "glass_a", "glass_b"],
+        active_channels=[0, 1],
+        arbiter=_OneShotArbiter("glass_a", "glass_b"),
+        detection_classes=set(),
+        record_sample_rate=48000,
+        _on_frame=None,
+        _on_detection=None,
+        _on_trigger=fired.append,
+        cfg=Config(),
+    )
+    rt.stats.update({
+        "frames": 0, "triggers": 0, "per_mic_triggers": {0: 0, 1: 0}, "mic_status": {},
+    })
+
+    rt._decide_and_fire(
+        {"_negative": 0.01, "glass_a": 0.95, "glass_b": 0.97},
+        np.array([[0.01, 0.95, 0.20], [0.01, 0.30, 0.97]]),
+        np.zeros((480, 2), dtype=np.float32),
+        -20.0, -40.0, None,
+    )
+
+    assert [(ev.class_name, ev.best_channel) for ev in fired] == [("glass_a", 0), ("glass_b", 1)]
+    assert rt.stats["triggers"] == 2
+
+
+class _ScriptedRing:
+    """A ring whose write index follows a script, one step per loop pass."""
+
+    def __init__(self, script: list[int], stop: threading.Event):
+        self.script = list(script)
+        self.stop = stop
+        self.discontinuity_idx: int | None = None
+
+    @property
+    def write_idx(self) -> int:
+        if len(self.script) == 1:
+            self.stop.set()
+            return self.script[0]
+        return self.script.pop(0)
+
+
+def _run_scripted_loop(script: list[int], *, max_backlog_hops: int = 5):
+    rt = _bare_runtime(
+        onset_gating=False,
+        live_monitor=False,
+        hop_input_n=10,
+        window_input_n=40,
+        _max_backlog_hops=max_backlog_hops,
+        cfg=Config(),
+        arbiter=SimpleNamespace(reset=lambda: resets.append(True)),
+    )
+    resets: list[bool] = []
+    starts: list[int] = []
+    rt.capture = SimpleNamespace(ring=_ScriptedRing(script, rt._stop))
+
+    def read(start):
+        starts.append(start)
+        return [np.zeros(40, dtype=np.float32)]
+
+    rt._read_channel_window = read
+    rt._process_window = lambda _waves, *, trigger: None
+    return rt, starts, resets
+
+
+def test_every_window_is_scored_when_audio_arrives_in_larger_blocks():
+    # Two hops of audio per block: both windows must be scored, not just the last.
+    rt, starts, _ = _run_scripted_loop([100, 120, 120, 140, 140, 140])
+    rt._run_loop()
+    assert starts == [70, 80, 90, 100]
+    assert rt.stats["windows_skipped"] == 0
+
+
+def test_a_long_stall_jumps_to_the_newest_window_and_is_counted(caplog):
+    rt, starts, _ = _run_scripted_loop([100, 200, 200])
+    with caplog.at_level("WARNING"):
+        rt._run_loop()
+    assert starts == [160]
+    assert rt.stats["windows_skipped"] == 9
+    assert "scoring fell behind the audio" in caplog.text
+
+
+def test_an_audio_dropout_resets_the_running_decision():
+    rt, starts, resets = _run_scripted_loop([100, 110, 120, 120])
+    ring = rt.capture.ring
+
+    def read(start):
+        starts.append(start)
+        ring.discontinuity_idx = 110  # the device drops out during the first window
+        return [np.zeros(40, dtype=np.float32)]
+
+    rt._read_channel_window = read
+    rt._run_loop()
+    assert starts == [70, 80]
+    assert resets == [True]
+    assert rt.stats["audio_dropouts"] == 1
+
+
+def test_silence_below_the_audio_floor_ends_the_current_sound():
+    """The model is not run below min_dbfs, so the loop itself must tell the
+    arbiter that the sound is over."""
+    cfg = Config.model_validate({
+        "dataset": {"target_classes": ["_negative", "glass"]},
+        "inference": {"min_dbfs": -50.0},
+    })
+    classes = ["_negative", "glass"]
+    fired: list[str] = []
+    rt = _bare_runtime(
+        cfg=cfg,
+        classes=classes,
+        onset_gating=False,
+        active_channels=[0],
+        arbiter=build_arbiter(cfg, classes),
+        detection_classes=set(),
+        record_sample_rate=48000,
+        _on_frame=None,
+        _on_detection=None,
+        _on_trigger=lambda ev: fired.append(ev.class_name),
+    )
+    rt.arbiter.refractory_s = 0.0  # the test does not run in real time
+    rt.stats.update({
+        "frames": 0, "windows": 0, "triggers": 0, "amplitude_skipped": 0,
+        "per_mic_triggers": {0: 0}, "mic_status": {},
+    })
+    probs = {"_negative": 0.01, "glass": 0.99}
+    rt._score_window = lambda _waves: (probs, np.array([[0.01, 0.99]]))
+    loud = [np.full(480, 0.1, dtype=np.float32)]
+    silent = [np.zeros(480, dtype=np.float32)]
+
+    for wave in [loud] * 5 + [silent] * 3 + [loud] * 5:
+        rt._process_window(wave, trigger=True)
+
+    assert fired == ["glass", "glass"]
 
 
 def test_failing_trigger_output_is_counted_not_raised():

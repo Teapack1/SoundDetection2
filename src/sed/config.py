@@ -1682,32 +1682,39 @@ class AugmentationCfg(BaseModel):
         return self
 
 
+# The target sounds are short (AGENTS.md: a clink or a clap is about 0.2 s).
+SHORT_EVENT_MS = 200
+
+
 class InferenceCfg(BaseModel):
-    hop_ms: int = 300
+    # How often a window is scored. Every window is decided on its own content,
+    # so this is a runtime setting (edge config.toml), not part of the model.
+    hop_ms: int = 50
     multi_mic_mode: str = "max"               # "max" | "best" | "single" | "mean"
     inference_channels: list[int] = Field(default_factory=lambda: [0])
-    # Onset-gated inference. When True, the runtime runs the same onset detector
-    # the recorder uses, scores ONE onset-centered window per transient, and
-    # decides with single-window gates — instead of a blind sliding window that
-    # demands `consecutive_frames` of sustained confidence. This matches how the
-    # training/frozen-test clips were built (onset-centered), so brief transients
-    # (e.g. glass clinks) are no longer missed by the temporal-consensus gate.
-    # The onset detector params come from the [onset] block (same as recording).
-    # On by default (review F8): the sliding path with smoothing needs a score
-    # held high for seconds and cannot fire on a 0.2 s event; the runtime
-    # refuses that combination (see `trigger_mode_problem`).
-    onset_gating_enabled: bool = True
-    # When False, live inference fires on the raw per-window probability the
-    # moment it crosses threshold (no median / EMA / hysteresis / consecutive
-    # frames). This makes the live decision identical to the frozen-test
-    # evaluation, which is always per-window. The other gates (threshold,
-    # negative_max, margin, refractory) still apply.
+    # False (default): the model classifies every overlapping window, one each
+    # `hop_ms`, with no onset detection. A clink without a clear attack is scored
+    # like any other. Decisions come from `runtime.smooth.ContinuousArbiter`.
+    # True: an onset detector ([onset], same as recording) picks the moments and
+    # the model scores one window per detected transient. Whatever the detector
+    # misses is never classified. Kept for comparison.
+    onset_gating_enabled: bool = False
+    # Median/EMA smoothing. No live mode uses these three; they are still
+    # accepted because older configs and bundles contain them.
     smoothing_enabled: bool = True
     smoothing_median_window: int = 3
     smoothing_ema_alpha: float = 0.4
     default_threshold: float = 0.9
+    # Continuous mode: a class fires after `consecutive_frames` windows in a row
+    # above its threshold. It can fire again after as many windows in a row at or
+    # below `hysteresis_low`, so one sound gives one trigger.
     hysteresis_low: float = 0.3
     consecutive_frames: int = 3
+    # Continuous mode: let two targets fire on the same moment, instead of only
+    # the one that wins the window. Needs a model with a separate score per class
+    # (loss = "bce_logits"). Off by default: offline scoring and calibration
+    # count one winner per window, so they understate false triggers with it on.
+    independent_targets: bool = False
     trigger_refractory_ms: int = 300
     margin_to_second_best: float = 0.08
     negative_max: float = 0.5
@@ -1739,27 +1746,6 @@ class InferenceCfg(BaseModel):
                 return [int(part.strip()) for part in stripped.split(",") if part.strip()]
             return [int(stripped)]
         return value
-
-    def trigger_mode_problem(self) -> str | None:
-        """Why this decision mode cannot fire on a short event, or None.
-
-        Review F8: without onset gating the runtime slides a window every
-        `hop_ms`, and smoothing (median, EMA, hysteresis, N consecutive
-        windows) then needs the score held above threshold for several hops.
-        A 0.2 s clink fills at most one window, so it never fires. Offline
-        scoring may still simulate this mode; the live runtime refuses it.
-        It is not a schema error, so older bundles that froze these keys still
-        load (the edge config decides the mode).
-        """
-        if self.onset_gating_enabled or not self.smoothing_enabled:
-            return None
-        return (
-            "[inference] onset_gating_enabled = false with smoothing_enabled = true "
-            f"needs a score held high over {self.consecutive_frames} smoothed windows "
-            f"at a {self.hop_ms} ms hop and cannot fire on a short event. Set "
-            "onset_gating_enabled = true (recommended), or smoothing_enabled = false "
-            "for per-window sliding decisions."
-        )
 
     @model_validator(mode="after")
     def _check_inference(self) -> "InferenceCfg":
@@ -2088,6 +2074,54 @@ class Config(BaseModel):
         """
         window = float(self.features.window_seconds)
         return min(float(self.onset.preroll_ms) / 1000.0, window * 0.30)
+
+    def trigger_mode_problem(self) -> str | None:
+        """Why the live decision cannot work with these settings, or None.
+
+        Continuous classification needs a step short enough that a brief sound
+        is whole in enough windows for `consecutive_frames` of them to agree.
+        Older configs carry a 300 ms step, which can miss a clink entirely, so
+        the runtime refuses to start rather than run deaf.
+        """
+        inf = self.inference
+        if inf.onset_gating_enabled:
+            return None
+        window_ms = float(self.features.window_seconds) * 1000.0
+        event_ms = min(float(SHORT_EVENT_MS), window_ms / 2.0)
+        whole = int((window_ms - event_ms) / inf.hop_ms + 1e-9)
+        needed = max(1, int(inf.consecutive_frames))
+        if whole < needed:
+            longest = int((window_ms - event_ms) / needed + 1e-9)
+            return (
+                f"[inference] hop_ms = {inf.hop_ms} is too long: a {event_ms:.0f} ms sound is "
+                f"whole in only {whole} of the {window_ms:.0f} ms windows, and a trigger needs "
+                f"{needed} in a row (consecutive_frames). Set hop_ms to {longest} or less in "
+                "config.toml; 50 is the default."
+            )
+        if inf.independent_targets and self._single_label_scores():
+            return (
+                "[inference] independent_targets = true needs a model that scores each class "
+                f"separately, but this one was trained with loss = {self.training.loss!r}, "
+                "whose scores share one total. Set independent_targets = false, or train "
+                'with loss = "bce_logits".'
+            )
+        return None
+
+    def trigger_mode_warning(self) -> str | None:
+        """What may make the live decision unreliable without blocking it, or None."""
+        if self.inference.onset_gating_enabled or self.training.crop_jitter_ms > 0:
+            return None
+        return (
+            "every window is classified, but this model was trained with each sound at one "
+            "fixed place in the window (training.crop_jitter_ms = 0). It may miss sounds or "
+            "trigger falsely when they sit elsewhere. Retrain with crop jitter, or check it "
+            "on recordings first."
+        )
+
+    def _single_label_scores(self) -> bool:
+        from sed.train.objective import is_single_label_loss
+
+        return is_single_label_loss(self)
 
     def mining_classes(self) -> set[str]:
         """Classes flagged for mining in `[targets]` (may include `_negative`)."""
@@ -2654,15 +2688,15 @@ auto_export = true
 # Frozen-test rules scored after training — same ids Batch evaluate writes.
 auto_test_rules = ["fixed@0.90"]
 [inference]
-# Every key in this block is live on the edge device: decision/calibration
-# parameters set here override the deployed model bundle (production tuning
-# happens on site). Keys you leave out keep the bundle's trained/calibrated
-# values. Feature/model geometry (hop_ms, window, mels) stays frozen with the
-# bundle and cannot be changed here.
+# Live on the edge device: decision settings here override the deployed model
+# bundle. Keys you leave out keep the bundle's trained/calibrated values, except
+# hop_ms and onset_gating_enabled, which use the defaults. Model geometry
+# (window, mels) stays frozen with the bundle and cannot be changed here.
 inference_channels = [0]
 multi_mic_mode = "max" # max | best | mean | single
-onset_gating_enabled = true # score one onset-centred window per transient
-smoothing_enabled = true # sliding mode only; ignored with onset gating
+onset_gating_enabled = false # false: classify every window | true: only after a detected onset
+hop_ms = 50 # score a new window this often
+consecutive_frames = 3 # windows in a row above the threshold before a trigger
 default_threshold = 0.9
 margin_to_second_best = 0.08
 negative_max = 0.5
@@ -2765,7 +2799,6 @@ _RUNTIME_BLOCKS = ("targets", "thresholds")
 # only targets/thresholds — decision knobs are tuned live on the edge instead
 # (see _EDGE_TUNABLE_INFERENCE_KEYS).
 _RUNTIME_INFERENCE_KEYS = {
-    "hop_ms",
     "default_threshold",
     "consecutive_frames",
     "min_dbfs",
@@ -2773,8 +2806,8 @@ _RUNTIME_INFERENCE_KEYS = {
 
 # Inference decision knobs the operator may tune in the edge config.toml after
 # deployment (production calibration happens on site). Only keys explicitly
-# present in the edge file override the bundle. hop_ms is NOT here: window
-# framing is part of the frozen model contract.
+# present in the edge file override the bundle. hop_ms is NOT here: like the
+# trigger mode it always comes from the edge config.
 _EDGE_TUNABLE_INFERENCE_KEYS = (
     "min_dbfs",
     "openvino_precision",
@@ -2787,6 +2820,7 @@ _EDGE_TUNABLE_INFERENCE_KEYS = (
     "smoothing_ema_alpha",
     "hysteresis_low",
     "trigger_refractory_ms",
+    "independent_targets",
 )
 
 
@@ -2999,8 +3033,8 @@ def load_config_for_inference_model(project_id: str, model_id: str = "") -> Conf
     bundle is used without writing config.toml, so callers can test an exported
     model before selecting it for deployment.
 
-    Model-correctness settings (feature geometry, hop_ms, classes) come from
-    that frozen bundle. Machine-local settings ([audio] sound card, [deploy],
+    Model-correctness settings (feature geometry, classes) come from that
+    frozen bundle. Machine-local settings ([audio] sound card, [deploy],
     [inference] topology, [artnet], [logging], [mining]) come from the edge
     config.toml, and any [inference] decision key or [targets] entry the
     operator sets there overrides the bundle — production calibration happens
@@ -3021,8 +3055,9 @@ def load_config_for_inference_model(project_id: str, model_id: str = "") -> Conf
     # Machine-local/operator settings come from the edge config.toml, never the
     # bundle: [audio] (sound card), [deploy], [artnet], [logging], [mining], and
     # [inference] topology (inference_channels / multi_mic_mode /
-    # onset_gating_enabled). Model shape ([model], [features], hop_ms) stays
-    # frozen with the bundle.
+    # onset_gating_enabled / hop_ms). Model shape ([model], [features]) stays
+    # frozen with the bundle. hop_ms only says how often a window is scored, and
+    # older bundles froze a 300 ms step that skips over short sounds.
     cfg.artnet = edge.artnet.model_copy(deep=True)
     cfg.deploy = edge.deploy.model_copy(deep=True)
     cfg.deploy.active_model = model_dir.name
@@ -3030,6 +3065,7 @@ def load_config_for_inference_model(project_id: str, model_id: str = "") -> Conf
     cfg.inference.inference_channels = list(edge.inference.inference_channels)
     cfg.inference.multi_mic_mode = edge.inference.multi_mic_mode
     cfg.inference.onset_gating_enabled = edge.inference.onset_gating_enabled
+    cfg.inference.hop_ms = edge.inference.hop_ms
     cfg.logging = edge.logging.model_copy(deep=True)
     cfg.mining = edge.mining.model_copy(deep=True)
     # Decision/calibration parameters are edge-tunable: production calibration

@@ -502,7 +502,8 @@ def _resolved_inference_help(ctx_params: dict | None = None) -> tuple[dict[str, 
         (
             "  inference: "
             f"window={cfg.features.window_seconds:g}s hop={cfg.inference.hop_ms}ms "
-            f"prob={probability_mode(cfg)} smoothing={_fmt_help_value(cfg.inference.smoothing_enabled)} "
+            f"trigger_mode={'onset' if cfg.inference.onset_gating_enabled else 'continuous'} "
+            f"prob={probability_mode(cfg)} "
             f"threshold={cfg.inference.default_threshold:g} negative_max={cfg.inference.negative_max:g} "
             f"margin={cfg.inference.margin_to_second_best:g} min_dbfs={min_dbfs}"
         ),

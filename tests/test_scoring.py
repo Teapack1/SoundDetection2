@@ -11,6 +11,7 @@ import pytest
 
 from sed.config import Config
 from sed.runtime.scoring import WindowScorer, build_arbiter, pool_mic_probabilities
+from sed.runtime.smooth import ContinuousArbiter, TriggerArbiter
 
 
 class StubBackend:
@@ -93,7 +94,7 @@ def test_build_arbiter_derives_suppressor_roles_from_targets_block():
         "model": {"classes": classes}, "dataset": {"target_classes": classes},
         "targets": {"hardnegs": {"enabled": True}},
     })
-    assert build_arbiter(cfg_enabled, classes).trigger_classes is None
+    assert build_arbiter(cfg_enabled, classes).trigger_classes == {"riedel_wine", "hardnegs"}
 
 
 def test_pooling_rejects_non_2d_input():
@@ -103,18 +104,22 @@ def test_pooling_rejects_non_2d_input():
         pool_mic_probabilities(np.array([0.5, 0.5]), "best", {0})
 
 
-def test_build_arbiter_disables_temporal_consensus_only_when_onset_gated():
-    """Onset-gated production scores one window per transient, so median/EMA and
-    N-of-N do not apply — reproducing it without this measures a different system."""
+def test_build_arbiter_follows_the_trigger_mode():
+    """Onset gating scores one window per transient, so it decides on that window
+    alone. Continuous classification follows a sound through several windows."""
     classes = ["_negative", "cheers"]
 
     gated = build_arbiter(_cfg(onset_gating=True), classes)
+    assert isinstance(gated, TriggerArbiter)
     assert gated.smoothers["cheers"].smoothing_enabled is False
     assert gated.smoothers["cheers"].consec == 1
 
-    sliding = build_arbiter(_cfg(onset_gating=False), classes)
-    assert sliding.smoothers["cheers"].smoothing_enabled is True
-    assert sliding.smoothers["cheers"].consec == 3
+    continuous = build_arbiter(_cfg(onset_gating=False), classes)
+    assert isinstance(continuous, ContinuousArbiter)
+    assert continuous.smoothers["cheers"].consecutive == 3
+    # Windows still contain the first sound for one window length.
+    window_s = _cfg().features.window_seconds
+    assert continuous.refractory_s == pytest.approx(max(window_s, 0.3))
 
 
 def test_window_scorer_pads_and_trims_to_the_model_window():

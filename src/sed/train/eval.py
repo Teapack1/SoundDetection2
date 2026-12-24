@@ -970,8 +970,8 @@ def evaluate_run(
     metrics["margin_to_second_best"] = float(run_cfg.inference.margin_to_second_best)
     # The frozen test scores each clip as one independent window, so temporal
     # smoothing (median/EMA/consecutive) never applies here — this metric set is
-    # always the per-window ("smoothing off") decision. We record the live
-    # setting so the report says whether production adds smoothing on top.
+    # always the per-window ("smoothing off") decision. Recorded from the config
+    # for older readers of this file; no live mode uses it any more.
     metrics["smoothing_enabled"] = bool(run_cfg.inference.smoothing_enabled)
     metrics["test_source"] = "model" if use_model_dataset else "current"
     # A mapped score is NOT the same statement as an unmapped one — the run was
