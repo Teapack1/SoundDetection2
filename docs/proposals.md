@@ -7,9 +7,14 @@ impact on "detect quiet clinks, never fire falsely".
 
 ## 1. Onset gate is the recall ceiling (review point E)
 
-**Settled 2026-12-24: the live app no longer uses the gate by default.** Every
-window is classified (`onset_gating_enabled = false`, 50 ms hop). The rest of
-this section applies only when the gate is switched back on.
+**Since 2026-12-26 the gate can be switched off** (`onset_gating_enabled = false`:
+every window is classified, 50 ms hop). It stays on by default, because the
+active cheers model was trained without crop jitter and gives more false
+triggers without the gate.
+
+Measured with `experiments/live_check` and a 0.4 s model trained with crop
+jitter: with the gate 119 of 145 clinks found, without it 144. All misses had an
+earlier onset within 0.5 s before the clink, which swallowed it (cause 1).
 
 With `onset_gating_enabled`, the model only scores windows the gate emits, so a
 clink the gate drops is a guaranteed miss. Synthetic test (128 BPM kick + hi-hat

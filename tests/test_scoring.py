@@ -94,6 +94,9 @@ def test_build_arbiter_derives_suppressor_roles_from_targets_block():
         "model": {"classes": classes}, "dataset": {"target_classes": classes},
         "targets": {"hardnegs": {"enabled": True}},
     })
+    # None: no restriction, every class except the negative one may fire.
+    assert build_arbiter(cfg_enabled, classes).trigger_classes is None
+    cfg_enabled.inference.onset_gating_enabled = False
     assert build_arbiter(cfg_enabled, classes).trigger_classes == {"riedel_wine", "hardnegs"}
 
 

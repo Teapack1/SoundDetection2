@@ -289,7 +289,7 @@ def test_silence_below_the_audio_floor_ends_the_current_sound():
     arbiter that the sound is over."""
     cfg = Config.model_validate({
         "dataset": {"target_classes": ["_negative", "glass"]},
-        "inference": {"min_dbfs": -50.0},
+        "inference": {"min_dbfs": -50.0, "onset_gating_enabled": False},
     })
     classes = ["_negative", "glass"]
     fired: list[str] = []

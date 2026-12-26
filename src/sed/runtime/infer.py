@@ -12,9 +12,9 @@ Architecture:
                                                    → arbiter
                                                    → TriggerEvent → callback
 
-Every window is classified and decided on; there is no onset detection. With
-`[inference] onset_gating_enabled = true` only windows around a detected onset
-are decided on instead.
+Two trigger modes. With `[inference] onset_gating_enabled = true` (default) only
+windows around a detected onset are decided on. With false, every window is
+classified and decided on, and there is no onset detection.
 
 The inference thread is a normal Python thread; OpenVINO/ONNX Runtime release
 the GIL during inference, so audio capture is not blocked. Engine selection
@@ -165,8 +165,8 @@ class RealtimeInference:
         # model: mel+efficientat uses MelExtractor, linear/PCEN use FeatureExtractor.
         self.mel = build_feature_extractor(cfg)
 
-        # Continuous mode (default) decides on every hop. Onset-gated mode decides
-        # on ONE onset-centered window per transient.
+        # Onset-gated mode (default) decides on ONE onset-centered window per
+        # transient. Continuous mode decides on every hop.
         self.onset_gating = bool(cfg.inference.onset_gating_enabled)
 
         # Smoother + arbiter — ONE arbiter sees the pooled per-class probability
@@ -398,8 +398,8 @@ class RealtimeInference:
         Two cadences share one thread (and one OpenVINO infer request):
 
           * **Hop frames** — every ``hop_ms`` the latest window is scored, which
-            also refreshes the live monitor. With onset gating OFF (default) this
-            is the decision path: every window runs the arbiter / trigger / mining.
+            also refreshes the live monitor. With onset gating OFF this is the
+            decision path: every window runs the arbiter / trigger / mining.
 
           * **Onset frames** — when onset gating is ON, each detected transient is
             scored on its own onset-centered window, and only those frames run the

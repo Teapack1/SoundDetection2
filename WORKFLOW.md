@@ -258,15 +258,17 @@ uv run sed inference --project <project_id> --verbose live --no-artnet
 ```
 Use `--target cheers_loud,cheers_quiet` to narrow active triggers. Stop with `Ctrl+C` once peaks, probabilities, and `DETECT` lines look right.
 
-**How it decides.** Every `[inference] hop_ms` (default 50 ms) the model classifies the newest window. There is no onset detection, so a clink without a clear attack is scored like any other sound.
+**How it decides.** The live bars refresh every `[inference] hop_ms` (default 50 ms). What can fire depends on the trigger mode, which you choose on the Inference page or with `[inference] onset_gating_enabled`. `hop_ms` and `onset_gating_enabled` always come from the edge `config.toml`, not from the model bundle.
+
+**Onset** (`true`, default): only the window around a detected onset is classified. A clink within 0.5 s after another sound can be missed.
+
+**Continuous** (`false`): the model classifies the newest window every `hop_ms`. There is no onset detection, so a clink without a clear attack is scored like any other sound.
 
 * A class fires after `consecutive_frames` windows in a row (default 3) above its threshold. The same sound does not fire again: the class re-arms after as many windows in a row at or below `hysteresis_low` (default 0.3).
 * After a trigger, other classes wait one window length. A second glass struck in that time usually fires late. One struck within about 0.15 s of the first can be missed.
 * `independent_targets = true` lets two glasses fire on the same moment. It needs a model trained with `loss = "bce_logits"`. Offline scores and calibrated thresholds count one winner per window, so measure false triggers on long recordings before you turn it on.
-* Train with `[training] crop_jitter_ms` above 0. Without it the model has only seen sounds at one place in the window, and `sed check deploy` warns about it.
+* Train with `[training] crop_jitter_ms` above 0. Without it the model has only seen sounds at one place in the window and fires falsely more often. `sed check deploy` warns about it.
 * `missed_windows=` in the log ("missed windows" on the Inference page) counts windows the computer was too slow to score. It should stay at 0.
-
-`onset_gating_enabled = true` brings back the older mode, where only windows around a detected onset are classified. `hop_ms` and `onset_gating_enabled` always come from the edge `config.toml`, not from the model bundle.
 
 ### Mine Detections (collect hard examples live)
 
@@ -286,7 +288,7 @@ uv run sed inference --project <project_id> --verbose live --no-artnet --mine
 
 * Saves `data_library/mined/<predicted_class>/<clip>.wav` + a sidecar labeled as the predicted class with `review_status = "pending"`. Pending clips never reach a training set.
 * Multichannel mined clips are split into per-channel mono clips right after saving (`[mining] split_channels`; `--no-split` keeps them whole); training uses the channel of the microphone that fired.
-* Windows above the mining threshold are saved, at most one clip per class every `[mining] min_interval_ms` (live bars show a `Mined:` counter). Every window is classified, so mining `_negative` saves clips all the time; turn it on only for a short session.
+* Windows above the mining threshold are saved, at most one clip per class every `[mining] min_interval_ms` (live bars show a `Mined:` counter). In Continuous mode every window counts, so mining `_negative` saves clips all the time; turn it on only for a short session.
 * Mined buckets appear in Inspect Library as `bucket=mined`. Listen to them in the Inspect **Mined** tab and triage each clip: accept it as `_negative` or reclassify it to the right class. Nothing is assigned to `_negative` automatically; older automatic mined rules are removed on the next compose.
 
 ---

@@ -51,12 +51,14 @@ auto_test = true
 [inference]
 inference_channels = [0,1,2]
 multi_mic_mode = "best" # best | max | mean | single
-# Classify every window, with no onset detection. true: classify only the
-# moments an onset detector picks.
-onset_gating_enabled = false
+# true: classify only the moments an onset detector picks. false: classify
+# every window. That needs a model trained with crop jitter: the active model
+# has none and gave 14 false triggers in 30 minutes instead of 5.
+onset_gating_enabled = true
 # Score a new window this often.
 hop_ms = 50
-# Windows in a row above the threshold before a trigger.
+# With onset_gating_enabled = false: windows in a row above the threshold
+# before a trigger.
 consecutive_frames = 3
 default_threshold = 0.9
 margin_to_second_best = 0.08

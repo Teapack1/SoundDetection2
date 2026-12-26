@@ -87,7 +87,7 @@ def build_arbiter(
 ) -> ContinuousArbiter | TriggerArbiter:
     """The production arbiter for the configured trigger mode.
 
-    Continuous classification (the default) follows each sound through the
+    Continuous classification follows each sound through the
     overlapping windows it appears in. With onset gating on, each transient is
     scored once on its own window, so there is no run of windows to follow and
     every window is decided on the spot. Reproducing production with the other

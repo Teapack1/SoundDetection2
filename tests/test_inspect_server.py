@@ -853,7 +853,7 @@ def test_inference_settings_have_no_decision_warnings_for_default_setup(tmp_path
     # An edge threshold with nothing calibrated to hide is not a warning.
     assert row["threshold_source"] == "edge override"
     assert row["calibrated_threshold"] is None
-    assert payload["inference"]["onset_gating_enabled"] is False
+    assert payload["inference"]["onset_gating_enabled"] is True
     # Trained with every sound at one place in the window: worth a warning, and
     # the only one. Crop jitter clears it.
     [warning] = payload["decision_warnings"]

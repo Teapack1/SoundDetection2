@@ -1692,13 +1692,15 @@ class InferenceCfg(BaseModel):
     hop_ms: int = 50
     multi_mic_mode: str = "max"               # "max" | "best" | "single" | "mean"
     inference_channels: list[int] = Field(default_factory=lambda: [0])
-    # False (default): the model classifies every overlapping window, one each
-    # `hop_ms`, with no onset detection. A clink without a clear attack is scored
-    # like any other. Decisions come from `runtime.smooth.ContinuousArbiter`.
-    # True: an onset detector ([onset], same as recording) picks the moments and
-    # the model scores one window per detected transient. Whatever the detector
-    # misses is never classified. Kept for comparison.
-    onset_gating_enabled: bool = False
+    # True (default): an onset detector ([onset], same as recording) picks the
+    # moments and the model scores one window per detected transient. Whatever
+    # the detector misses is never classified.
+    # False: the model classifies every overlapping window, one each `hop_ms`,
+    # with no onset detection. A clink without a clear attack is scored like any
+    # other. Decisions come from `runtime.smooth.ContinuousArbiter`. Use a model
+    # trained with crop jitter: one trained without it gave more false triggers
+    # this way (measured 2026-12-26, experiments/live_check).
+    onset_gating_enabled: bool = True
     # Median/EMA smoothing. No live mode uses these three; they are still
     # accepted because older configs and bundles contain them.
     smoothing_enabled: bool = True
@@ -2694,9 +2696,9 @@ auto_test_rules = ["fixed@0.90"]
 # (window, mels) stays frozen with the bundle and cannot be changed here.
 inference_channels = [0]
 multi_mic_mode = "max" # max | best | mean | single
-onset_gating_enabled = false # false: classify every window | true: only after a detected onset
+onset_gating_enabled = true # true: classify only after a detected onset | false: every window (needs a model trained with crop jitter)
 hop_ms = 50 # score a new window this often
-consecutive_frames = 3 # windows in a row above the threshold before a trigger
+consecutive_frames = 3 # every-window mode: windows in a row above the threshold before a trigger
 default_threshold = 0.9
 margin_to_second_best = 0.08
 negative_max = 0.5

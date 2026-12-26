@@ -1,6 +1,6 @@
 """Measure the onset gate on recorded audio.
 
-Inference with ``[inference] onset_gating_enabled = true`` (off by default)
+Inference with ``[inference] onset_gating_enabled = true`` (the default)
 scores exactly one window per onset the detector emits, so in that mode **the
 onset detector is a hard ceiling on system recall** — a clink it misses is one
 the model never sees. False alarms are counted per 1000 scored windows (onset

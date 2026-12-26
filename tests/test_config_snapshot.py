@@ -287,7 +287,7 @@ def test_project_template_lists_negative_as_editable_class(tmp_path, monkeypatch
     assert "specaugment_enabled = false" in text
     assert "fmax = 15000" not in text
     assert "hop_ms = 300" not in text
-    assert "onset_gating_enabled = false" in text
+    assert "onset_gating_enabled = true" in text
     assert "smoothing_enabled" not in text
     assert "inference_channels = [0]" in text
     # Read from the schema rather than pinned, so a default change updates the
@@ -316,7 +316,7 @@ def test_project_template_lists_negative_as_editable_class(tmp_path, monkeypatch
     assert cfg.training.class_balance == "off"
     assert cfg.features.fmax == 15000
     assert cfg.inference.hop_ms == 50
-    assert cfg.inference.onset_gating_enabled is False
+    assert cfg.inference.onset_gating_enabled is True
     assert cfg.trigger_mode_problem() is None
     assert cfg.inference.inference_channels == [0]
     assert cfg.inference.min_dbfs is None

@@ -99,14 +99,15 @@ metadata, not a class.
 ## Runtime
 
 ```text
-capture → ring buffer → newest window every hop_ms → resample → features
-→ OpenVINO → per-mic pooling → arbiter → ZMQ/ArtNet
+capture → ring buffer → window (at an onset, or every hop_ms) → resample
+→ features → OpenVINO → per-mic pooling → arbiter → ZMQ/ArtNet
 ```
 
-Every window is classified; there is no onset detection (decided 2026-12-24).
-`onset_gating_enabled = true` scores one window per merged onset instead; the
-gate then caps recall (see `docs/proposals.md`). Multi-mic pooling: `best` (default for
-separated zones), `max`, `mean`, `single`.
+Two trigger modes. Onset (`onset_gating_enabled = true`, default) scores one
+window per merged onset; the gate then caps recall (see `docs/proposals.md`).
+Continuous (`false`) classifies every window, with no onset detection. It needs
+a model trained with `crop_jitter_ms` above 0. Multi-mic pooling: `best`
+(default for separated zones), `max`, `mean`, `single`.
 
 ## Avoided
 

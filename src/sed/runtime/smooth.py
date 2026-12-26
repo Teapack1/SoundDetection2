@@ -2,11 +2,12 @@
 
 Two arbiters, one per trigger mode:
 
-  * `ContinuousArbiter` (default) — every overlapping window is scored, with no
-    onset detection. A sound appears in many windows in a row, so a class fires
-    once after N windows in a row and re-arms once the sound has left.
-  * `TriggerArbiter` — one decision per window. Used with onset gating, where
-    each detected transient is scored once, and by offline comparisons.
+  * `TriggerArbiter` — one decision per window. Used with onset gating (the
+    default), where each detected transient is scored once, and by offline
+    comparisons.
+  * `ContinuousArbiter` — every overlapping window is scored, with no onset
+    detection. A sound appears in many windows in a row, so a class fires once
+    after N windows in a row and re-arms once the sound has left.
 
 `TriggerArbiter` can also run a per-class smoothing chain (no live mode uses it):
     median(window) → EMA(α) → threshold + hysteresis + N-of-N consensus

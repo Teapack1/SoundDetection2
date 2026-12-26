@@ -1,4 +1,4 @@
-"""The live decision: every window is classified, with no onset detection.
+"""The live decision when every window is classified, with no onset detection.
 
 Review F8 still holds: settings that cannot catch a short event are refused.
 """
@@ -14,10 +14,12 @@ HOP_S = 0.05
 LOUD = 0.97
 
 
-def _cfg(classes=("_negative", "glass_a", "glass_b"), **sections) -> Config:
+def _cfg(classes=("_negative", "glass_a", "glass_b"), inference=None, **sections) -> Config:
+    """A config in continuous mode, unless `inference` says otherwise."""
     return Config.model_validate({
         "dataset": {"target_classes": list(classes)},
         "features": {"window_seconds": 0.4},
+        "inference": {"onset_gating_enabled": False, **(inference or {})},
         **sections,
     })
 
@@ -40,10 +42,12 @@ B = {"_negative": 0.02, "glass_b": LOUD}
 # ---- settings ---------------------------------------------------------------
 
 
-def test_classifying_every_window_is_the_default():
+def test_onset_is_the_default_and_continuous_works_with_the_default_step():
     cfg = Config()
-    assert cfg.inference.onset_gating_enabled is False
+    assert cfg.inference.onset_gating_enabled is True
     assert cfg.inference.hop_ms == 50
+    assert cfg.trigger_mode_problem() is None
+    cfg.inference.onset_gating_enabled = False
     assert cfg.trigger_mode_problem() is None
 
 
