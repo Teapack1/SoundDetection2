@@ -650,16 +650,18 @@ def doctor_deploy(cfg: Config, project_id: str) -> list[Check]:
                    f"INT8={'✓' if int8.exists() else '✗'} "
                    f"FP16={'✓' if fp16.exists() else '✗'}"))
 
-    # --- (a2) decision mode can fire on a short event? (review F8) ---
-    problem = cfg.inference.trigger_mode_problem()
+    # --- (a2) decision settings can catch a short event? (review F8) ---
+    problem = cfg.trigger_mode_problem()
+    warning = cfg.trigger_mode_warning()
     if problem is not None:
-        out.append(_fail("trigger mode", problem,
-                         "set [inference] onset_gating_enabled = true in config.toml"))
+        out.append(_fail("trigger mode", problem, "change [inference] in config.toml"))
+    elif warning is not None:
+        out.append(_warn("trigger mode", warning, "set [training] crop_jitter_ms and retrain"))
     else:
         out.append(_ok(
             "trigger mode",
             "onset-gated" if cfg.inference.onset_gating_enabled
-            else "sliding, per-window (no smoothing)",
+            else f"continuous, every window, {cfg.inference.hop_ms} ms apart",
         ))
 
     # --- (b) thresholds: calibrated, and actually in use? (review F7) ---
@@ -724,23 +726,21 @@ def doctor_deploy(cfg: Config, project_id: str) -> list[Check]:
                     "INFERENCE_NUM_THREADS": str(cfg.inference.inference_threads)},
         )
         req = cm.create_infer_request()
-        from sed.audio.features import (
-            feature_band_count,
-            feature_channels,
-            feature_frame_count_for_cfg,
-        )
+        from sed.runtime.scoring import WindowScorer
 
-        n_mels = feature_band_count(cfg.features, cfg.model.sample_rate)
-        n_frames = feature_frame_count_for_cfg(cfg)
-        n_ch = feature_channels(cfg.features)
-        x = np.random.randn(b, n_ch, n_mels, n_frames).astype(np.float32)
+        # Time what the runtime does per window: resample and features for every
+        # microphone, then the model.
+        scorer = WindowScorer(cfg, backend=None, classes=list(cfg.model.classes))
+        waves = [
+            np.random.randn(scorer.window_input_n).astype(np.float32) * 0.01 for _ in range(b)
+        ]
         # warm
         for _ in range(10):
-            req.infer({0: x})
+            req.infer({0: scorer.features_for(waves)})
         times = []
         for _ in range(50):
             t0 = time.perf_counter()
-            req.infer({0: x})
+            req.infer({0: scorer.features_for(waves)})
             times.append((time.perf_counter() - t0) * 1000)
         times.sort()
         p50, p99 = times[25], times[49]
@@ -858,6 +858,7 @@ def render(
       • one-line summary footer (PASS/WARN/FAIL counts)
     """
     from rich.console import Console
+    from rich.markup import escape
     from rich.table import Table
     console = Console()
     table = Table(title=title, header_style="bold")
@@ -867,7 +868,7 @@ def render(
     table.add_column("detail")
     for c in checks:
         style = {"PASS": "green", "WARN": "yellow", "FAIL": "red"}[c.status]
-        table.add_row(c.emoji, c.name, f"[{style}]{c.status}[/{style}]", c.detail)
+        table.add_row(c.emoji, c.name, f"[{style}]{c.status}[/{style}]", escape(c.detail))
     console.print(table)
     # Show fix advice for any non-PASS
     bad = [c for c in checks if c.status != "PASS"]
@@ -876,7 +877,7 @@ def render(
         for c in bad:
             if c.fix:
                 console.print(f"  [{('red' if c.status == 'FAIL' else 'yellow')}]"
-                              f"• {c.name}[/]: {c.fix}")
+                              f"• {c.name}[/]: {escape(c.fix)}")
     if recommendations:
         console.print("\n[bold]Recommendations:[/bold]"
                       "  [dim](heuristics from dataset stats — review and apply manually)[/dim]")

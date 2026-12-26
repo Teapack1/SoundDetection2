@@ -51,14 +51,15 @@ auto_test = true
 [inference]
 inference_channels = [0,1,2]
 multi_mic_mode = "best" # best | max | mean | single
-# Score one onset-centered window per transient (matches how clips were
-# recorded) instead of a blind sliding window needing 3-frame consensus.
+# true: classify only the moments an onset detector picks. false: classify
+# every window. That needs a model trained with crop jitter: the active model
+# has none and gave 14 false triggers in 30 minutes instead of 5.
 onset_gating_enabled = true
-# Score a new sliding window every hop_ms (window overlap). Sets the live
-# monitor refresh rate; with onset_gating_enabled the bars update every hop but
-# triggers fire only on detected onsets.
-hop_ms = 300
-smoothing_enabled = true
+# Score a new window this often.
+hop_ms = 50
+# With onset_gating_enabled = false: windows in a row above the threshold
+# before a trigger.
+consecutive_frames = 3
 default_threshold = 0.9
 margin_to_second_best = 0.08
 negative_max = 0.5

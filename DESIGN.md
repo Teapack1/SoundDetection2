@@ -53,6 +53,10 @@ output. The edge needs no PyTorch.
 - Model window ~0.4 s. Training crops long clips so the onset sits
   `min(preroll, 30 % of window)` into the window — the geometry the onset-gated
   runtime scores.
+- Tests run no onset detection (decided 2026-12-24). A test clip longer than the
+  window is cut around the moment stored with it. Without a stored moment it is
+  scored in windows from end to end, 50 ms apart, and the strongest one counts.
+  Thresholds and calibration apply to tests as defined.
 - Three independent stages: basis (mel or linear STFT), compression (`log`,
   `db`, `none`, `pcen`), normalization (`none`, z-score, min-max; global or per
   band; fixed by a checkpoint contract or fitted on the training split).
@@ -95,13 +99,15 @@ metadata, not a class.
 ## Runtime
 
 ```text
-capture → ring buffer → onset detector (StreamingSuperflux) → onset-aligned
-window → resample → features → OpenVINO → per-mic pooling → arbiter → ZMQ/ArtNet
+capture → ring buffer → window (at an onset, or every hop_ms) → resample
+→ features → OpenVINO → per-mic pooling → arbiter → ZMQ/ArtNet
 ```
 
-Onset-gated mode scores one window per merged onset; the gate therefore caps
-recall (see `docs/proposals.md`). Multi-mic pooling: `best` (default for
-separated zones), `max`, `mean`, `single`.
+Two trigger modes. Onset (`onset_gating_enabled = true`, default) scores one
+window per merged onset; the gate then caps recall (see `docs/proposals.md`).
+Continuous (`false`) classifies every window, with no onset detection. It needs
+a model trained with `crop_jitter_ms` above 0. Multi-mic pooling: `best`
+(default for separated zones), `max`, `mean`, `single`.
 
 ## Avoided
 

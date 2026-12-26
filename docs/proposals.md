@@ -7,6 +7,15 @@ impact on "detect quiet clinks, never fire falsely".
 
 ## 1. Onset gate is the recall ceiling (review point E)
 
+**Since 2026-12-26 the gate can be switched off** (`onset_gating_enabled = false`:
+every window is classified, 50 ms hop). It stays on by default, because the
+active cheers model was trained without crop jitter and gives more false
+triggers without the gate.
+
+Measured with `experiments/live_check` and a 0.4 s model trained with crop
+jitter: with the gate 119 of 145 clinks found, without it 144. All misses had an
+earlier onset within 0.5 s before the clink, which swallowed it (cause 1).
+
 With `onset_gating_enabled`, the model only scores windows the gate emits, so a
 clink the gate drops is a guaranteed miss. Synthetic test (128 BPM kick + hi-hat
 bed, −40 dBFS clinks, current detector): **clink recall at the gate 0.19** with
@@ -127,7 +136,6 @@ fallback_value = 255
 | item | problem | fix |
 |---|---|---|
 | **A. FP calibration** | "venue" sweeps the *training* negatives; `WindowScorer` scores the first 0.4 s of each clip instead of the onset-aligned window; "library" includes positive recordings; suppressor wins counted as fires; grid stops at 0.95 and an unmet budget is saved silently | frame with `load_training_window`; held-out negatives + hardnegs (val side, test, or a `calibration` rule); count with `operating_point.sweep`; quantile grid to 0.999; flag unmet budget; report the Wilson upper bound |
-| sliding-mode defaults | `onset_gating_enabled = false` with median 3 + EMA 0.4 + 3 consecutive 300 ms frames cannot fire on a 0.2 s event | default to onset gating, or single-window decisions at ≤ 100 ms hop (see 1) |
 | corpus duplicates | 232 filenames appear in several corpus folders; 104/232 sampled are byte-identical, incl. `-bar-hardnegs-19-PNY-299` vs `-cheers/-cheers-19-PNY-299` (same audio, conflicting labels) | content hash in `pretraining/_index.jsonl`; identical audio shares one split group; `sed check train` lists label conflicts |
 | INT8 | `QuantizationPreset.PERFORMANCE` (symmetric activations) | `MIXED`; A/B against FP16 at the deployed operating point |
 | BN recalibration | applied without checking it helps | score val before/after, keep the better |

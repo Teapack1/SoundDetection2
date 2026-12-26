@@ -8513,7 +8513,7 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
             <section class="train-control-group" aria-labelledby="train-data-sampling-heading">
               <h5 id="train-data-sampling-heading">Data &amp; sampling <span>training examples seen by the model</span></h5>
               <div class="library-filters">
-                <label id="train-crop_jitter_ms-field" data-tip="Randomly move the training window earlier or later by up to this many milliseconds. Only longer recordings with enough context can move. Try 20–40 ms to test sensitivity to onset timing. Zero keeps the usual crop. Validation, test and live timing stay fixed.">crop jitter (±ms)
+                <label id="train-crop_jitter_ms-field" data-tip="Randomly move the training window earlier or later by up to this many milliseconds. Only longer recordings with enough context can move. Try 20–40 ms to test sensitivity to onset timing. Zero keeps the usual crop, which suits only the onset trigger: continuous inference sees sounds anywhere in the window. Validation and test timing stay fixed.">crop jitter (±ms)
                   <input id="train-crop_jitter_ms" type="number" step="1" min="0"></label>
                 <label class="check" data-tip="SpecAugment randomly blanks frequency rows and time frames of each training feature so the model cannot rely on one narrow band or instant. It is effective only when enabled and at least one mask width is non-zero; works with supervised and BYOL objectives.">
                   <input id="train-specaugment_enabled" type="checkbox"> SpecAugment</label>
@@ -9121,8 +9121,8 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
             <div class="infer-run-options">
               <label>trigger mode
                 <div class="infer-mode-tabs" id="train-infer-trigger-mode">
-                  <button type="button" id="train-infer-trigger-sliding" data-onset="false">Sliding</button>
-                  <button type="button" id="train-infer-trigger-onset" data-onset="true">Onset</button>
+                  <button type="button" id="train-infer-trigger-sliding" data-onset="false" data-tip="Classify every window, with no onset detection.">Continuous</button>
+                  <button type="button" id="train-infer-trigger-onset" data-onset="true" data-tip="Classify only the moments an onset detector picks. Sounds it misses are never classified.">Onset</button>
                 </div>
               </label>
               <label class="infer-check"><input id="train-infer-min-dbfs-off" type="checkbox"> audio floor off</label>
@@ -26242,7 +26242,7 @@ function renderInferenceDevices(d) {
             ["channels", (d.inference_channels || []).join(",") + " / needs " + (d.required_channels || 1)],
             ["capture", (d.record_sample_rate || 0) + " Hz · block " + (d.blocksize || 0)],
             ["pooling", inf.multi_mic_mode || d.multi_mic_mode || "—"],
-            ["trigger", (inf.onset_gating_enabled || d.onset_gating_enabled) ? "onset" : "sliding"],
+            ["trigger", (inf.onset_gating_enabled || d.onset_gating_enabled) ? "onset" : "continuous"],
         ];
         main.innerHTML = rows.map(r => "<div class=\"infer-kv\"><span>" + trainEsc(r[0]) + "</span><b>" + trainEsc(r[1]) + "</b></div>").join("");
     }
@@ -26424,16 +26424,12 @@ function onInferMinDbfsOffChange() {
 }
 
 // Review F7/F8: what the runtime and `sed check deploy` would warn about,
-// shown before Start. The trigger-mode check also follows the Sliding/Onset
+// shown before Start. The trigger-mode check also follows the Continuous/Onset
 // toggle, which is not saved until inference starts.
 function renderInferenceDecisionWarnings() {
     const box = trainEl("infer-decision-warnings"); if (!box) return;
     const d = INFER_SETTINGS || {};
-    const inf = d.inference || {};
-    const warnings = (d.decision_warnings || []).filter(w => !String(w).startsWith("Inference will refuse to start"));
-    if (!INFER_ONSET_ENABLED && inf.smoothing_enabled) {
-        warnings.unshift("Sliding trigger with smoothing on cannot fire on a short event, so inference will refuse to start. Choose Onset, or set [inference] smoothing_enabled = false.");
-    }
+    const warnings = (d.decision_warnings || []).filter(w => !INFER_ONSET_ENABLED || !String(w).startsWith("Continuous mode: "));
     box.innerHTML = warnings.map(w => "<div class=\"infer-warning\">" + trainEsc(w) + "</div>").join("");
 }
 
@@ -26443,7 +26439,7 @@ function updateInferenceRunSummary() {
     const bits = [];
     bits.push("channels " + inferDraftChannels().join(","));
     bits.push("pooling " + inferSelectedMode());
-    bits.push(INFER_ONSET_ENABLED ? "onset trigger" : "sliding trigger");
+    bits.push(INFER_ONSET_ENABLED ? "onset trigger" : "continuous");
     const min = inferMinDbfsValue();
     bits.push("floor " + (min == null ? "off" : (min + " dBFS")));
     bits.push("targets " + (inferSelectedTargets().join(", ") || "none"));
@@ -26673,6 +26669,7 @@ function renderInferenceHealth(inf, stats) {
         ["detections", stats.triggers || 0],
         ["floor", stats.min_dbfs == null ? "off" : (stats.amplitude_gate ? "below " : "clear ") + Number(stats.min_dbfs).toFixed(1)],
         ["input drops", cap.xruns || 0],
+        ["missed windows", stats.windows_skipped || 0],
         ["outputs", (inf.artnet ? "ArtNet " : "") + (inf.mining ? "mining" : "safe")],
     ];
     box.innerHTML = fields.map(r => "<div class=\"infer-kv\"><span>" + trainEsc(r[0]) + "</span><b>" + trainEsc(r[1]) + "</b></div>").join("");

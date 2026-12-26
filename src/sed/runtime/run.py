@@ -1,7 +1,7 @@
 """Main 24/7 runtime entry.
 
 Wires together:
-    AudioCapture → RealtimeInference → TriggerArbiter → (terminal log + ZMQ pub + ArtNet)
+    AudioCapture → RealtimeInference → arbiter → (terminal log + ZMQ pub + ArtNet)
 
 Design:
   - Watchdog: pings systemd if Type=notify, so the unit auto-restarts on hang.
@@ -327,9 +327,9 @@ def run(
         format="%(asctime)s %(name)s %(levelname)s: %(message)s",
     )
     quiet_noisy_loggers()
-    # Review F8: refuse a decision mode that cannot fire on a short event,
+    # Review F8: refuse decision settings that cannot catch a short event,
     # before opening audio or the model.
-    problem = cfg.inference.trigger_mode_problem()
+    problem = cfg.trigger_mode_problem()
     if problem is not None:
         log.error("refusing to start inference: %s", problem)
         raise SystemExit(f"refusing to start inference: {problem}")
@@ -530,7 +530,7 @@ def run(
                             last_verbose = now
                             _log_verbose_frame(runtime, active_trigger_classes, console, mining_on)
                     elif now - last_verbose >= 1.0:
-                        # Sliding mode: steady ~1 Hz frame line.
+                        # Continuous mode: steady ~1 Hz frame line.
                         last_verbose = now
                         _log_verbose_frame(runtime, active_trigger_classes, console, mining_on)
                 if not _healthy():
@@ -760,8 +760,8 @@ def _startup_lines(
         (
             f"Decision: window {cfg.features.window_seconds:.3g}s | "
             f"hop {cfg.inference.hop_ms} ms | probabilities {probability_mode(cfg)} | "
-            f"audio_floor {audio_floor} | onset trigger "
-            f"{'on' if cfg.inference.onset_gating_enabled else 'off'}"
+            f"audio_floor {audio_floor} | trigger mode "
+            f"{'onset' if cfg.inference.onset_gating_enabled else 'continuous'}"
         ),
         (
             f"Outputs: ArtNet {'on' if artnet_enabled else 'off'}"
@@ -786,7 +786,8 @@ def _format_heartbeat(runtime: RealtimeInference) -> str:
         f"peak={stats.get('audio_peak_dbfs', -120.0):.1f}dBFS "
         f"rms={stats.get('audio_rms_dbfs', -120.0):.1f}dBFS "
         f"audio_floor={_audio_floor_state(stats)} "
-        f"below_floor={stats.get('amplitude_skipped', 0)}"
+        f"below_floor={stats.get('amplitude_skipped', 0)} "
+        f"missed_windows={stats.get('windows_skipped', 0)}"
     )
 
 

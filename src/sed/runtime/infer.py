@@ -5,12 +5,16 @@ Architecture:
     AudioCapture (PortAudio thread)
         └─► RingBuffer
                 └─► Inference thread (every hop_ms):
-                      read 1 s window → log-mel → inference backend
+                      read one window → log-mel → inference backend
                                                    (OpenVINO IR → ONNX →
                                                     PyTorch checkpoint)
                                                    → objective-aware probs
-                                                   → smoother + arbiter
+                                                   → arbiter
                                                    → TriggerEvent → callback
+
+Two trigger modes. With `[inference] onset_gating_enabled = true` (default) only
+windows around a detected onset are decided on. With false, every window is
+classified and decided on, and there is no onset detection.
 
 The inference thread is a normal Python thread; OpenVINO/ONNX Runtime release
 the GIL during inference, so audio capture is not blocked. Engine selection
@@ -51,6 +55,10 @@ from sed.runtime.smooth import TriggerEvent
 from sed.train.objective import logits_to_probabilities
 
 log = logging.getLogger(__name__)
+
+# Continuous mode catches up on windows that are at most this late. Older ones
+# are skipped, because a trigger for them would come too late to be useful.
+MAX_BACKLOG_MS = 250
 
 
 @dataclass
@@ -99,9 +107,12 @@ class RealtimeInference:
         model_precision: str | None = None,
         max_consecutive_errors: int = 10,
     ):
-        problem = cfg.inference.trigger_mode_problem()
+        problem = cfg.trigger_mode_problem()
         if problem is not None:
             raise ValueError(f"refusing to start inference: {problem}")
+        warning = cfg.trigger_mode_warning()
+        if warning is not None:
+            log.warning("%s", warning)
         self.cfg = cfg
         # Supervision (review F1): a window that raises is logged and skipped;
         # this many failures in a row means the loop is broken, so it stops
@@ -154,9 +165,8 @@ class RealtimeInference:
         # model: mel+efficientat uses MelExtractor, linear/PCEN use FeatureExtractor.
         self.mel = build_feature_extractor(cfg)
 
-        # Onset-gated mode scores ONE onset-centered window per transient, so the
-        # temporal-consensus machinery (median/EMA/consecutive frames) does not
-        # apply — each window is gated on the spot, exactly like the frozen test.
+        # Onset-gated mode (default) decides on ONE onset-centered window per
+        # transient. Continuous mode decides on every hop.
         self.onset_gating = bool(cfg.inference.onset_gating_enabled)
 
         # Smoother + arbiter — ONE arbiter sees the pooled per-class probability
@@ -164,8 +174,7 @@ class RealtimeInference:
         # Per-class thresholds come from [targets].<cls>.threshold, falling back to
         # legacy [thresholds] then inference.default_threshold (Config helper).
         # Built through the shared factory so offline replay and FP/1000
-        # calibration decide exactly as production does — including the
-        # onset-gating override that switches temporal consensus off.
+        # calibration decide exactly as production does.
         self.arbiter = _build_arbiter(
             cfg, self.classes,
             trigger_classes=self.active_trigger_classes,
@@ -177,6 +186,13 @@ class RealtimeInference:
         self.hop_input_n = int(round(cfg.inference.hop_ms / 1000.0 * self.record_sample_rate))
         if self.window_input_n <= 0 or self.window_feature_n <= 0 or self.hop_input_n <= 0:
             raise ValueError("runtime window_seconds and inference.hop_ms must produce samples")
+        # How far scoring may lag before old windows are skipped. Audio arrives
+        # a block at a time, so the limit must hold at least two blocks.
+        backlog_n = max(
+            MAX_BACKLOG_MS / 1000.0 * self.record_sample_rate, 2 * cfg.audio.blocksize
+        )
+        self._max_backlog_hops = max(1, int(backlog_n / self.hop_input_n))
+        self._skip_warned_ts = float("-inf")
 
         # Determine which physical mics feed inference. inference_channels is an
         # ordered list of physical channel indexes (independent of the recording
@@ -284,6 +300,7 @@ class RealtimeInference:
             "frames": 0,
             "windows": 0,
             "onset_windows": 0,  # onset-gated frames scored (== onsets passed)
+            "windows_skipped": 0,  # hops never scored because scoring fell behind
             "triggers": 0,
             "amplitude_skipped": 0,
             "audio_rms_dbfs": -120.0,
@@ -380,24 +397,20 @@ class RealtimeInference:
 
         Two cadences share one thread (and one OpenVINO infer request):
 
-          * **Display frames** — every ``hop_ms`` we score the latest sliding
-            window and refresh the live monitor's mic levels + class probabilities.
-            This keeps the bars responsive (~hop rate) instead of frozen between
-            transients. When onset gating is OFF this is also the decision path
-            (trigger each hop, the legacy sliding behaviour).
+          * **Hop frames** — every ``hop_ms`` the latest window is scored, which
+            also refreshes the live monitor. With onset gating OFF this is the
+            decision path: every window runs the arbiter / trigger / mining.
 
           * **Onset frames** — when onset gating is ON, each detected transient is
-            scored on its own onset-centered window (matching the recorded/frozen
-            distribution) and only those frames run the arbiter / trigger / mining.
-
-        So with gating on: bars update every hop, but a trigger fires only on a
-        real onset. With gating ON and no live monitor (e.g. the edge service),
-        display frames are skipped so silence costs no inference.
+            scored on its own onset-centered window, and only those frames run the
+            arbiter. Hop frames then only feed the live monitor, and are skipped
+            without one (e.g. the edge service).
         """
-        # Hop-paced display frames only matter for the live monitor. When onset
-        # gating is OFF they are the decision path, so they always run.
+        # With onset gating ON, hop frames only matter for the live monitor.
+        # With it OFF they are the decision path, so they always run.
         do_display = (not self.onset_gating) or self.live_monitor
-        next_idx = self.capture.ring.write_idx       # absolute end-sample of next display frame
+        next_idx = self.capture.ring.write_idx       # absolute end-sample of next hop frame
+        gap_seen = getattr(self.capture.ring, "discontinuity_idx", None)
         while not self._stop.is_set():
             self.stats["loop_heartbeat"] = time.monotonic()
             if self.failed is not None:
@@ -419,14 +432,28 @@ class RealtimeInference:
                     did_work = True
 
             if do_display and now_idx - next_idx >= self.hop_input_n:
-                # Catch up if we're behind (>1 hop).
-                while now_idx - next_idx >= self.hop_input_n:
-                    next_idx += self.hop_input_n
+                # Deciding needs every window, so a short stall is caught up on
+                # one hop at a time. The monitor only needs the newest one, and
+                # so does the decision once a trigger would come too late.
+                hops = (now_idx - next_idx) // self.hop_input_n
+                if self.onset_gating or hops > self._max_backlog_hops:
+                    next_idx += (hops - 1) * self.hop_input_n
+                    if not self.onset_gating:
+                        self._count_skipped_windows(hops - 1)
+                next_idx += self.hop_input_n
+                if not self.onset_gating:
+                    gap = getattr(self.capture.ring, "discontinuity_idx", None)
+                    if gap != gap_seen:
+                        # Audio from before a dropout says nothing about the
+                        # sound playing after it.
+                        gap_seen = gap
+                        self.arbiter.reset()
+                        self._count_dropout("windows spanning the gap are not scored")
                 window_start = next_idx - self.window_input_n
                 try:
                     channel_waves = self._read_channel_window(window_start)
                 except ValueError as e:
-                    log.warning("ring read failed: %s", e)
+                    log.debug("window read failed: %s", e)
                 else:
                     self._process_window_supervised(
                         channel_waves, trigger=not self.onset_gating
@@ -435,6 +462,29 @@ class RealtimeInference:
 
             if not did_work:
                 time.sleep(0.005)
+
+    def _count_dropout(self, consequence: str) -> None:
+        self.stats["audio_dropouts"] = int(self.stats.get("audio_dropouts", 0)) + 1
+        log.warning("audio input reconnected; %s", consequence)
+
+    def _count_skipped_windows(self, skipped: int) -> None:
+        """Record hops that were never scored, and say so at most once a minute.
+
+        A sound is only caught in the windows that are scored, so a model too
+        slow for `hop_ms` misses sounds without any other sign of it.
+        """
+        self.stats["windows_skipped"] += skipped
+        now = time.monotonic()
+        if now - self._skip_warned_ts < 60.0:
+            return
+        self._skip_warned_ts = now
+        log.warning(
+            "scoring fell behind the audio: %d windows skipped so far (average %.1f ms "
+            "per window, one due every %d ms). If this keeps happening, use a smaller "
+            "model, fewer microphones or a longer [inference] hop_ms.",
+            self.stats["windows_skipped"], self.stats["infer_ms_avg"],
+            self.cfg.inference.hop_ms,
+        )
 
     def _pop_due_onsets(self, now_idx: int) -> list[int]:
         """Pop queued onsets whose full window (preroll + postroll) is captured."""
@@ -500,8 +550,8 @@ class RealtimeInference:
 
         ``trigger`` controls whether the scored window runs the full decision
         path (arbiter → trigger → mining). Display-only frames (``trigger=False``)
-        refresh the live monitor's levels/probabilities without advancing the
-        arbiter, so they never fire on non-onset windows.
+        (onset gating only) refresh the live monitor's levels/probabilities
+        without advancing the arbiter, so they never fire on non-onset windows.
         """
         audio_window = np.stack(channel_waves, axis=1)
         audio_mono = audio_window.mean(axis=1)
@@ -522,6 +572,10 @@ class RealtimeInference:
             self.stats["last_probs"] = zero_probs
             self.stats["last_smoothed"] = zero_probs
             self._clear_mic_score_status()
+            if trigger and not self.onset_gating:
+                # Silence ends a sound. Without this the arbiter would still be
+                # waiting for the last one to finish when the next one starts.
+                self.arbiter.step_all(zero_probs)
             if self._on_frame is not None:
                 self._call_output("frame", self._on_frame, zero_probs)
             return
@@ -652,7 +706,7 @@ class RealtimeInference:
         rms_dbfs: float,
         min_dbfs: float | None,
     ) -> None:
-        ev = self.arbiter.step(prob_dict)
+        events = self.arbiter.step_all(prob_dict)
         self.stats["frames"] += 1
         smoothed = dict(self.arbiter.last_smoothed)
         self.stats["last_probs"] = prob_dict
@@ -660,7 +714,7 @@ class RealtimeInference:
         if self._on_frame is not None:
             self._call_output("frame", self._on_frame, prob_dict)
         emitted_detection_classes: set[str] = set()
-        if ev is not None:
+        for ev in events:
             self.stats["triggers"] += 1
             # Which mic detected most strongly?
             ci = self.classes.index(ev.class_name)
@@ -827,10 +881,9 @@ class RealtimeInference:
             self._pending_onsets.clear()
         self._onset_base_idx = int(gap_idx)
         self._onset_gap_seen = int(gap_idx)
-        self.stats["audio_dropouts"] = int(self.stats.get("audio_dropouts", 0)) + 1
-        log.warning(
-            "audio input reconnected; onset detection restarted%s",
-            f" ({dropped} queued onset(s) dropped)" if dropped else "",
+        self._count_dropout(
+            "onset detection restarted"
+            + (f" ({dropped} queued onset(s) dropped)" if dropped else "")
         )
 
     def _update_mic_onset_status(self, detector, channel: int, events: list) -> None:

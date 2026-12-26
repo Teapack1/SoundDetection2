@@ -673,9 +673,10 @@ def _score_review_set(
         _prediction_records,
         _runtime_decisions,
         _write_prediction_table,
+        strongest_windows,
     )
 
-    ds = SedDataset(review.csv_path, classes, cfg, layout=ProjectLayout(project_id))
+    ds = SedDataset(review.csv_path, classes, cfg, layout=ProjectLayout(project_id), scan=True)
     loader = DataLoader(ds, batch_size=max(1, int(cfg.training.batch_size)), shuffle=False, num_workers=0)
     probs_chunks: list[np.ndarray] = []
     targets_chunks: list[np.ndarray] = []
@@ -687,6 +688,8 @@ def _score_review_set(
     if probs_chunks:
         probs = np.concatenate(probs_chunks, axis=0)
         targets = targets_to_one_hot_np(np.concatenate(targets_chunks, axis=0), len(classes))
+        keep = strongest_windows(probs, ds.window_rows, classes, cfg)
+        probs, targets = probs[keep], targets[keep]
     else:
         probs = np.zeros((0, len(classes)), dtype=np.float32)
         targets = np.zeros((0, len(classes)), dtype=np.float32)
@@ -887,17 +890,31 @@ def generate_explanations(
         records = records[:limit]
         probs = probs[:limit]
 
-    ds = SedDataset(review.csv_path, model_classes, run_cfg, layout=ProjectLayout(project_id))
+    from sed.train.eval import strongest_windows
+
+    # Explain the same window of each clip that the scores above come from.
+    ds = SedDataset(
+        review.csv_path, model_classes, run_cfg, layout=ProjectLayout(project_id), scan=True
+    )
     target_indices = _target_class_indices(probs, model_classes, records or rows, classes)
     artifacts: list[dict[str, Any]] = []
     with torch.no_grad():
         logits_all: list[np.ndarray] = []
+        probs_all: list[np.ndarray] = []
         loader = DataLoader(ds, batch_size=max(1, int(run_cfg.training.batch_size)), shuffle=False, num_workers=0)
         for x_batch, _y in loader:
-            logits_all.append(lit(x_batch).detach().cpu().numpy())
-        logits = np.concatenate(logits_all, axis=0) if logits_all else np.zeros_like(probs)
-    for i in range(min(len(rows), len(ds))):
-        x, _y = ds[i]
+            batch_logits = lit(x_batch).detach()
+            logits_all.append(batch_logits.cpu().numpy())
+            probs_all.append(logits_to_probabilities(batch_logits, run_cfg).cpu().numpy())
+        keep: list[int] = []
+        logits = np.zeros_like(probs)
+        if logits_all:
+            keep = strongest_windows(
+                np.concatenate(probs_all, axis=0), ds.window_rows, model_classes, run_cfg
+            )
+            logits = np.concatenate(logits_all, axis=0)[keep]
+    for i in range(min(len(rows), len(keep))):
+        x, _y = ds[keep[i]]
         row = rows[i]
         record = records[i] if i < len(records) else {}
         for class_index in target_indices[i] if i < len(target_indices) else [int(np.argmax(probs[i]))]:

@@ -29,9 +29,10 @@ class OnsetMerger:
     """Collapse per-mic onsets into the single global onset stream.
 
     One physical transient is seen by every mic that can hear it, and often by
-    successive detector frames on the same mic. Production scores it once: the
-    merged stream is what `[inference] onset_gating_enabled` actually feeds to
-    the model, so it is also the stream any offline measurement must reproduce.
+    successive detector frames on the same mic. Onset-gated inference scores it
+    once: the merged stream is what `[inference] onset_gating_enabled = true`
+    feeds to the model, so it is also the stream any offline measurement of that
+    mode must reproduce.
 
     The rule is a strictly-monotonic cooldown against the last *accepted* onset,
     shared across all mics — not a per-mic refractory, and not the grouping

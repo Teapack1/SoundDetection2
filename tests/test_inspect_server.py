@@ -803,7 +803,7 @@ def test_inference_settings_report_threshold_sources_and_decision_warnings(tmp_p
     text = layout.config_toml.read_text(encoding="utf-8")
     layout.config_toml.write_text(text.replace(
         'multi_mic_mode = "best"\n',
-        'multi_mic_mode = "best"\nonset_gating_enabled = false\nsmoothing_enabled = true\n',
+        'multi_mic_mode = "best"\nhop_ms = 300\n',
     ), encoding="utf-8")
     model_dir = _seed_inference_bundle(layout, "run-exported", exported=True)
     tc_path = model_dir / "training_config.json"
@@ -825,7 +825,10 @@ def test_inference_settings_report_threshold_sources_and_decision_warnings(tmp_p
     assert src["overrides_calibration"] is True
     assert "bundle calibrated 0.93" in src["text"]
     warnings = payload["decision_warnings"]
-    assert any(w.startswith("Inference will refuse to start:") for w in warnings), warnings
+    assert any(
+        w.startswith("Continuous mode: inference will refuse to start: [inference] hop_ms = 300")
+        for w in warnings
+    ), warnings
     assert any(
         "cheers_loud: threshold 0.60 comes from the edge override" in w
         and "calibrated 0.93" in w
@@ -850,6 +853,17 @@ def test_inference_settings_have_no_decision_warnings_for_default_setup(tmp_path
     # An edge threshold with nothing calibrated to hide is not a warning.
     assert row["threshold_source"] == "edge override"
     assert row["calibrated_threshold"] is None
+    assert payload["inference"]["onset_gating_enabled"] is True
+    # Trained with every sound at one place in the window: worth a warning, and
+    # the only one. Crop jitter clears it.
+    [warning] = payload["decision_warnings"]
+    assert warning.startswith("Continuous mode: ")
+    assert "crop_jitter_ms = 0" in warning
+    tc_path = layout.model_dir("run-exported") / "training_config.json"
+    tc = json.loads(tc_path.read_text(encoding="utf-8"))
+    tc["training"] = {"crop_jitter_ms": 50}
+    tc_path.write_text(json.dumps(tc), encoding="utf-8")
+    payload = _inference_settings_payload("p", layout, load_config("p"))
     assert payload["decision_warnings"] == []
 
 
