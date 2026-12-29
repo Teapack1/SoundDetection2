@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -196,12 +197,13 @@ def test_test_validation_reserved_and_copied_recordings_are_refused(project, tmp
     first = _recording(rec / "a.wav", 6, [(3.0, 3000, 0.9)])
     (rec / "b.wav").write_bytes(first.read_bytes())
     (rec / "broken.wav").write_bytes(b"not audio")
+    _recording(rec / "short.wav", 0.2, [])
     Library()
     (tmp_path / "library" / "mining_skip.csv").write_text("file,reason\nrio.wav,reserved\n")
 
     result = mine_recordings("bar", [rec])
     refused = {p.name: why for p, why in result.refused}
-    assert set(refused) == {"held.wav", "rio.wav", "b.wav", "broken.wav"}
+    assert set(refused) == {"held.wav", "rio.wav", "b.wav", "broken.wav", "short.wav"}
     assert "test" in refused["held.wav"]
     assert [r.path.name for r in result.recordings] == ["a.wav"]
 
@@ -236,3 +238,19 @@ def test_the_scorer_pads_the_last_batch(monkeypatch, tmp_path):
     waves = [np.zeros(round(0.4 * 48000), dtype=np.float32)] * 40
     assert scorer(waves, 48000).shape == (40, 2)
     assert seen == [32, 32]
+
+
+def test_a_kind_is_compared_with_all_its_clips():
+    """0, 20 and 40 degrees apart: the last is unlike the first but like the second."""
+    calls = [mine.Call(Path("a.wav"), str(i), 0, 0.0, "cheers", 0.9 - i / 10, {}) for i in range(3)]
+    scan = mine.RecordingScan(Path("a.wav"), "a", 1.0, 1.0, calls)
+    angles = {str(i): np.deg2rad(20 * i) for i in range(3)}
+
+    def look(call):
+        angle = angles[call.recording_id]
+        return np.array([np.cos(angle), np.sin(angle)])
+
+    chosen, left_out = mine.select_calls(
+        [scan], MiningSettings(per_kind=2, kind_similarity=0.9), look=look)
+    assert [c.recording_id for c in chosen] == ["0", "1"]
+    assert left_out["too many that look alike"] == 1

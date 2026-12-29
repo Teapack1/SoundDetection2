@@ -63,7 +63,7 @@ class MiningSettings:
     min_score: float = 0.2        # calls below this are not worth hearing
     hop_s: float = 0.05
     clip_s: float = 1.2           # saved length; training crops its own window
-    kind_similarity: float = 0.92
+    kind_similarity: float = 0.88  # checked by eye on real recordings, 29 Dec 2026
 
     def __post_init__(self) -> None:
         if self.max_clips < 1 or self.per_recording < 1 or self.per_kind < 1:
@@ -378,7 +378,7 @@ def select_calls(
     """The strongest calls within the limits per recording and per kind."""
     left_out: Counter = Counter()
     per_recording: Counter = Counter()
-    kinds: list[tuple[np.ndarray, int]] = []
+    kinds: list[list[np.ndarray]] = []
     chosen: list[Call] = []
     calls = sorted(
         (c for scan in scans for c in scan.calls),
@@ -389,25 +389,26 @@ def select_calls(
                for t in (known or {}).get(call.recording_id, ())):
             left_out["mined before"] += 1
             continue
-        if len(chosen) >= settings.max_clips:
-            left_out["over the clip limit"] += 1
-            continue
         if per_recording[call.recording_id] >= settings.per_recording:
             left_out["over the limit per recording"] += 1
             continue
+        if len(chosen) >= settings.max_clips:
+            left_out["over the clip limit"] += 1
+            continue
         shape = look(call)
-        match = max(
-            range(len(kinds)), key=lambda k: float(kinds[k][0] @ shape), default=None,
+        # Compared with every clip of a kind, so a kind can't start twice
+        # because its first clip was an unusual one.
+        likeness, kind = max(
+            ((float(member @ shape), k) for k, members in enumerate(kinds) for member in members),
+            default=(-1.0, -1),
         )
-        if match is not None and float(kinds[match][0] @ shape) < settings.kind_similarity:
-            match = None
-        if match is None:
-            kinds.append((shape, 1))
-        elif kinds[match][1] >= settings.per_kind:
+        if likeness < settings.kind_similarity:
+            kinds.append([shape])
+        elif len(kinds[kind]) >= settings.per_kind:
             left_out["too many that look alike"] += 1
             continue
         else:
-            kinds[match] = (kinds[match][0], kinds[match][1] + 1)
+            kinds[kind].append(shape)
         per_recording[call.recording_id] += 1
         chosen.append(call)
     return chosen, left_out
@@ -504,6 +505,9 @@ def mine_recordings(
         reason, spans = skip_list.spans(path, digest)
         if reason is not None:
             result.refused.append((path, reason))
+            continue
+        if seconds < float(cfg.features.window_seconds):
+            result.refused.append((path, "shorter than one model window"))
             continue
         if digest in seen:
             result.refused.append((path, "a copy of another recording in this scan"))
