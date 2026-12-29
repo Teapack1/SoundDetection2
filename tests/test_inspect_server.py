@@ -9285,3 +9285,98 @@ glass = { role = "suppressor", mine = true, mine_threshold = 0.42 }
         assert "cutlery" not in cfg2.model.classes
     finally:
         httpd.shutdown()
+
+
+def test_recording_scan_job_reports_result_error_and_cancel(tmp_path, monkeypatch):
+    from sed.runtime import mine_recordings as mine
+
+    cfg, layout = _setup_dataset_project(tmp_path, monkeypatch, n_glass=1)
+    recordings = tmp_path / "recordings"
+    recordings.mkdir()
+    sf.write(recordings / "bar.wav", np.zeros(800, dtype=np.float32), 8000)
+    calls = []
+
+    def fake(project_id, paths, *, model_id, settings, progress, cancelled):
+        calls.append((project_id, [p.name for p in paths], settings))
+        progress({"done_s": 5.0, "total_s": 10.0, "name": "bar.wav"})
+        if settings.max_clips == 1:
+            raise RuntimeError("model is broken")
+        if settings.max_clips == 2:
+            while not cancelled():
+                time.sleep(0.01)
+            raise mine.MiningCancelled
+        return mine.MiningResult()
+
+    monkeypatch.setattr(mine, "mine_recordings", fake)
+    httpd, port = _serve(cfg, layout)
+    base = f"http://127.0.0.1:{port}/api/mined/scan"
+
+    def start(**body):
+        job = _post_json(f"{base}/start", {"paths": str(recordings), **body})["job"]
+        return f"{base}/status?job_id={job['job_id']}"
+
+    try:
+        done = _wait_for_job(start(max_clips=30, min_score_percent=0))["job"]
+        assert done["state"] == "finished"
+        assert done["result"]["saved"] == 0
+        assert calls[0][1] == ["bar.wav"]
+        assert calls[0][2].min_score == 0.0
+
+        failed = _wait_for_job(start(max_clips=1))["job"]
+        assert (failed["state"], failed["error"]) == ("error", "model is broken")
+
+        status = start(max_clips=2)
+        assert _post_json(f"{base}/cancel", {})["cancelling"] is True
+        assert _wait_for_job(status)["job"]["state"] == "canceled"
+    finally:
+        _post_json(f"{base}/cancel", {})
+        httpd.shutdown()
+
+
+@pytest.mark.parametrize("body", [
+    {"paths": ""},
+    {"paths": "/no/such/folder"},
+    {"paths": ".", "min_score_percent": 100},
+    {"paths": ".", "model_id": "../elsewhere"},
+])
+def test_recording_scan_refuses_bad_input(tmp_path, monkeypatch, body):
+    cfg, layout = _setup_dataset_project(tmp_path, monkeypatch, n_glass=1)
+    sf.write(tmp_path / "bar.wav", np.zeros(800, dtype=np.float32), 8000)
+    if body["paths"] == ".":
+        body = {**body, "paths": str(tmp_path / "bar.wav")}
+    httpd, port = _serve(cfg, layout)
+    try:
+        with pytest.raises(urllib.error.HTTPError) as error:
+            _post_json(f"http://127.0.0.1:{port}/api/mined/scan/start", body)
+        assert error.value.code == 400
+    finally:
+        httpd.shutdown()
+
+
+def test_mined_clip_confirmed_in_the_ui_becomes_a_training_negative(tmp_path, monkeypatch):
+    """The whole path: a pending scan clip trains only after a person confirms it."""
+    from sed.data.library import Library, LibraryClip
+
+    cfg, layout = _setup_dataset_project(tmp_path, monkeypatch, n_glass=1)
+    lib = Library()
+    wav = lib.mined_dir("glass") / "recabc_c0_t00001000_p_12345678_mined.wav"
+    sf.write(wav, np.zeros(9600, dtype=np.float32), 8000)
+    wav.with_suffix(".json").write_text(json.dumps({
+        "uuid": "u1", "label": "glass", "category": "mined", "review_status": "pending",
+        "session_id": "mined-abc", "source_split_group": "mined-abc",
+        "onset_offset_s": 0.52, "origin": "recording_scan",
+    }))
+    lib.append_sidecar(wav)
+    httpd, port = _serve(cfg, layout)
+    try:
+        moved = _post_json(
+            f"http://127.0.0.1:{port}/api/mined/triage",
+            {"paths": [str(wav)], "action": "accept_negative"},
+        )
+    finally:
+        httpd.shutdown()
+    assert moved["moved"] == 1
+    clip = LibraryClip.from_sidecar(Path(moved["paths"][0]), lib.root)
+    assert (clip.label, clip.category, clip.review_status) == ("_negative", "sounds", "accepted")
+    assert clip.source_split_group == "mined-abc"
+    assert clip.onset_offset_s == 0.52

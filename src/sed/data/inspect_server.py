@@ -2323,6 +2323,9 @@ def make_handler(
     augment_cancel_event = threading.Event()
     delete_lock = threading.Lock()
     delete_job: dict | None = None
+    mining_scan_lock = threading.Lock()
+    mining_scan_job: dict | None = None
+    mining_scan_cancel = threading.Event()
     integrity_lock = threading.Lock()
     integrity_job: dict | None = None
     refresh_lock = threading.Lock()
@@ -2662,6 +2665,9 @@ def make_handler(
             elif url.path == "/api/delete/status":
                 qs = parse_qs(url.query)
                 self._handle_delete_status((qs.get("job_id", [""])[0] or "").strip())
+            elif url.path == "/api/mined/scan/status":
+                qs = parse_qs(url.query)
+                self._handle_mining_scan_status((qs.get("job_id", [""])[0] or "").strip())
             elif url.path == "/api/dataset/integrity/status":
                 qs = parse_qs(url.query)
                 self._handle_integrity_status((qs.get("job_id", [""])[0] or "").strip())
@@ -2766,6 +2772,10 @@ def make_handler(
                 self._handle_integrity_start(); return
             if url.path == "/api/review-data/start":
                 self._handle_review_data_start(); return
+            if url.path == "/api/mined/scan/start":
+                self._handle_mining_scan_start(); return
+            if url.path == "/api/mined/scan/cancel":
+                self._handle_mining_scan_cancel(); return
             if url.path == "/api/mined/triage":
                 self._handle_mined_triage()
                 return
@@ -3070,6 +3080,95 @@ def make_handler(
             self._send_job_status(
                 delete_lock, lambda: delete_job, job_id, lambda job: _job_status_payload(job, missing="no delete job"),
             )
+
+        def _handle_mining_scan_status(self, job_id: str = "") -> None:
+            self._send_job_status(
+                mining_scan_lock, lambda: mining_scan_job, job_id,
+                lambda job: _job_status_payload(job, missing="no recording scan"),
+            )
+
+        def _handle_mining_scan_cancel(self) -> None:
+            with mining_scan_lock:
+                running = bool(
+                    mining_scan_job and mining_scan_job.get("state") in {"starting", "running"})
+            if running:
+                mining_scan_cancel.set()
+            self._send_json({"ok": True, "cancelling": running})
+
+        def _handle_mining_scan_start(self) -> None:
+            """Scan long recordings for a model's false calls, in the background."""
+            nonlocal mining_scan_job
+            from sed.runtime.mine_recordings import (
+                MiningCancelled,
+                MiningSettings,
+                find_recordings,
+                mine_recordings,
+            )
+
+            try:
+                body = self._read_json_body()
+                raw_paths = [
+                    line.strip() for line in str(body.get("paths") or "").splitlines()
+                    if line.strip()
+                ]
+                if not raw_paths:
+                    raise ValueError("enter a recording or a folder")
+                files = find_recordings(Path(p) for p in raw_paths)
+                if not files:
+                    raise ValueError("no audio files found there")
+                settings = MiningSettings(
+                    max_clips=int(body.get("max_clips") or 100),
+                    per_recording=int(body.get("per_recording") or 10),
+                    min_score=float(body.get("min_score_percent", 20)) / 100.0,
+                )
+                model_id = str(body.get("model_id") or "").strip()
+                if model_id and _safe_resolve_model_dir(layout, model_id) is None:
+                    raise ValueError(f"unknown model: {model_id}")
+            except (ValueError, TypeError, OSError) as exc:
+                self._send_json({"ok": False, "error": str(exc)}, status=400)
+                return
+
+            with mining_scan_lock:
+                if mining_scan_job and mining_scan_job.get("state") in {"starting", "running"}:
+                    self._send_json(
+                        {"ok": False, "error": "a recording scan is already running"}, status=409)
+                    return
+                mining_scan_cancel.clear()
+                job = mining_scan_job = {
+                    "job_id": uuid.uuid4().hex[:12], "state": "starting", "progress": 0.0,
+                    "current_name": "", "files": len(files), "result": None, "error": "",
+                    "started_at": time.time(), "ended_at": None,
+                }
+
+            def progress(update: dict) -> None:
+                total = float(update.get("total_s") or 0.0)
+                with mining_scan_lock:
+                    job["state"] = "running"
+                    job["current_name"] = str(update.get("name") or "")
+                    job["progress"] = min(1.0, update["done_s"] / total) if total else 0.0
+
+            def run_job() -> None:
+                outcome: dict = {}
+                try:
+                    result = mine_recordings(
+                        project_id, files, model_id=model_id, settings=settings,
+                        progress=progress, cancelled=mining_scan_cancel.is_set,
+                    )
+                    outcome = {"state": "finished", "progress": 1.0, "result": result.summary()}
+                except MiningCancelled:
+                    outcome = {"state": "canceled"}
+                except Exception as exc:  # noqa: BLE001 - shown to the user
+                    log.exception("recording scan failed")
+                    outcome = {"state": "error", "error": str(exc)}
+                finally:
+                    with mining_scan_lock:
+                        job.update(outcome, current_name="", ended_at=time.time())
+
+            thread = threading.Thread(target=run_job, name="sed-recording-scan", daemon=True)
+            with mining_scan_lock:
+                payload = _job_status_payload(job, missing="no recording scan")
+            thread.start()
+            self._send_json(payload)
 
         def _handle_mined_triage(self) -> None:
             try:
@@ -4920,6 +5019,21 @@ def make_handler(
                     "eta_s": None, "tab": clip_job.get("tab"),
                     "section": None,
                 }, False)
+
+            # -- scan of long recordings for false calls --
+            with mining_scan_lock:
+                mj = dict(mining_scan_job) if mining_scan_job else None
+            if mj:
+                inc, fin = gate(mj)
+                if inc:
+                    emit({
+                        "type": "mining_scan", "job_id": mj.get("job_id"), "state": mj.get("state"),
+                        "title": "Scanning recordings for false calls",
+                        "detail": str(mj.get("current_name") or ""),
+                        "progress": mj.get("progress"), "elapsed_s": elapsed_of(mj),
+                        "eta_s": eta_from_progress(mj, mj.get("progress")),
+                        "tab": "mined", "section": None,
+                    }, fin)
 
             # -- cached audio-integrity scan --
             with integrity_lock:
