@@ -7903,6 +7903,32 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
 
 {# ---- Mined hardnegs tab ---------------------------------------------- #}
 <div class="tab-panel" id="tab-mined">
+  {% if interactive %}
+  <div class="library-section" id="mining-scan" style="margin-bottom: 1rem">
+    <h3>Find false calls in long recordings</h3>
+    <div class="library-filters">
+      <label style="grid-column: 1 / -1" data-tip="Use recordings that hold no target sound. Test, validation and reserved recordings are refused. To keep other recordings or known target moments out, list them in data_library/mining_skip.csv.">recordings or folders, one per line
+        <textarea id="mining-scan-paths" rows="2" spellcheck="false" placeholder="/path/to/recordings"></textarea>
+      </label>
+      <label data-tip="The model whose false calls you want to find. A model rarely makes false calls on recordings it was trained on.">model
+        <select id="mining-scan-model"><option value="">active model</option></select>
+      </label>
+      <label data-tip="The strongest calls are saved, up to this number.">most clips
+        <input id="mining-scan-max" type="number" min="1" step="10" value="100">
+      </label>
+      <label data-tip="So that one recording doesn't fill the whole set.">most per recording
+        <input id="mining-scan-per-recording" type="number" min="1" step="1" value="10">
+      </label>
+      <label data-tip="Lower than the live threshold on purpose: near misses are useful for training too.">lowest score %
+        <input id="mining-scan-min" type="number" min="0" max="99" step="5" value="20">
+      </label>
+    </div>
+    <button type="button" class="btn-sm" id="mining-scan-start">Scan recordings</button>
+    <button type="button" class="btn-sm" id="mining-scan-cancel" hidden>Stop</button>
+    <span class="section-status" id="mining-scan-status">Clips wait here until you confirm them. None is used for training before that.</span>
+    <div id="mining-scan-result" style="font-size: 0.82rem; margin-top: 0.5rem"></div>
+  </div>
+  {% endif %}
   {% if interactive or mined_panels %}
   <div class="aug-filters">
     {% if interactive %}
@@ -7936,7 +7962,7 @@ button.btn-sm:disabled { opacity: 0.55; cursor: default; }
   {% endif %}
   {% if not mined_panels %}
   <div class="notice">
-    No mined detections yet. Run live inference with:<br>
+    No mined detections yet. {% if interactive %}Scan long recordings above, or run{% else %}Run{% endif %} live inference with:<br>
     <code>uv run sed inference --project {{ project_id }} --target &lt;class&gt; --mine-detections</code>
   </div>
   {% else %}
@@ -19472,6 +19498,104 @@ if (delBtn) {
             flash(`delete failed: ${e.message || e}`, "err");
         }
     });
+}
+
+// --- Scan long recordings for false calls ----------------------------------
+const miningScanStart = document.getElementById("mining-scan-start");
+if (miningScanStart) {
+    const field = name => document.getElementById(`mining-scan-${name}`);
+    const cancelBtn = field("cancel"), statusEl = field("status"), resultEl = field("result");
+
+    const loadModels = async () => {
+        try {
+            const d = await (await fetch("/api/inference/models")).json();
+            if (!d.ok) throw new Error(d.error || "could not list the models");
+            const runnable = (d.models || []).filter(m => m.can_run);
+            field("model").innerHTML = runnable.map(m =>
+                `<option value="${escapeHtml(m.model_id)}"${m.model_id === (d.active || d.selected) ? " selected" : ""}>`
+                + `${escapeHtml(m.model_id)}${m.active ? " (active)" : ""}</option>`).join("")
+                || `<option value="">no trained model</option>`;
+            miningScanStart.disabled = runnable.length === 0;
+        } catch (e) {
+            statusEl.textContent = `models: ${e.message || e}`;
+        }
+    };
+
+    const showResult = result => {
+        const rows = (result.per_recording || []).map(r =>
+            `<tr><td>${escapeHtml(r.name)}</td><td>${r.minutes}</td><td>${r.calls}</td><td>${r.selected}</td></tr>`);
+        const refused = (result.refused || []).map(r =>
+            `<li>${escapeHtml(r.path.split("/").pop())}: ${escapeHtml(r.reason)}</li>`);
+        const left = Object.entries(result.left_out || {}).map(([why, n]) => `${n} ${escapeHtml(why)}`);
+        resultEl.innerHTML =
+            (rows.length ? `<details><summary>Per recording</summary><table><thead><tr><th>recording</th><th>minutes</th><th>calls</th><th>saved</th></tr></thead><tbody>${rows.join("")}</tbody></table></details>` : "")
+            + (left.length ? `<p>Not saved: ${left.join(", ")}.</p>` : "")
+            + (refused.length ? `<details open><summary>Not scanned (${refused.length})</summary><ul>${refused.join("")}</ul></details>` : "");
+    };
+
+    const follow = async job => {
+        miningScanStart.disabled = true;
+        cancelBtn.hidden = false;
+        cancelBtn.disabled = false;
+        try {
+            const jobId = job.job_id;
+            while (["starting", "running"].includes(job.state)) {
+                statusEl.textContent = `scanning ${Math.round(100 * Number(job.progress || 0))}%`
+                    + (job.current_name ? ` · ${job.current_name}` : "");
+                await sleep(500);
+                const r = await fetch(`/api/mined/scan/status?job_id=${encodeURIComponent(jobId)}`, { cache: "no-store" });
+                const d = await r.json();
+                if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
+                job = d.job;
+            }
+            if (job.state === "error") throw new Error(job.error || "scan failed");
+            if (job.state === "canceled") {
+                statusEl.textContent = "stopped, nothing was saved";
+                return;
+            }
+            const result = job.result || {};
+            statusEl.textContent = `${result.saved} clip(s) saved from ${result.calls} call(s) in ${(60 * Number(result.hours || 0)).toFixed(1)} min`;
+            showResult(result);
+            if (result.saved) await refreshReviewData({ scopes: "mined", silent: true });
+        } finally {
+            miningScanStart.disabled = false;
+            cancelBtn.hidden = true;
+        }
+    };
+    const fail = e => {
+        statusEl.textContent = `scan failed: ${e.message || e}`;
+        flash(`scan failed: ${e.message || e}`, "err");
+    };
+
+    miningScanStart.addEventListener("click", async () => {
+        resultEl.innerHTML = "";
+        try {
+            const r = await fetch("/api/mined/scan/start", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                    paths: field("paths").value,
+                    model_id: field("model").value,
+                    max_clips: field("max").value,
+                    per_recording: field("per-recording").value,
+                    min_score_percent: field("min").value || 0,
+                }),
+            });
+            const d = await r.json();
+            if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
+            await follow(d.job);
+        } catch (e) { fail(e); }
+    });
+    cancelBtn.addEventListener("click", async () => {
+        cancelBtn.disabled = true;
+        statusEl.textContent = "stopping…";
+        await fetch("/api/mined/scan/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    });
+    loadModels();
+    // A scan keeps running when the page is reloaded: pick it up again.
+    fetch("/api/mined/scan/status", { cache: "no-store" }).then(r => r.ok ? r.json() : null).then(d => {
+        if (d && d.ok && ["starting", "running"].includes(d.job.state)) follow(d.job).catch(fail);
+    }).catch(() => {});
 }
 
 // --- Mined Triage buttons --------------------------------------------------

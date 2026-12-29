@@ -260,6 +260,25 @@ Use `--target cheers_loud,cheers_quiet` to narrow active triggers. Stop with `Ct
 
 The live bars refresh every `[inference] hop_ms` (default 300 ms). With `onset_gating_enabled`, bars update each hop but a trigger fires only on a detected onset.
 
+### Mine False Calls from Long Recordings
+
+Scan recordings that hold no target sound and save the model's strongest false calls for review: Inspect **Mined** tab, *Find false calls in long recordings*, or:
+
+```bash
+uv run sed dataset mine /path/to/recordings --project <project_id> [--model <model_id>] [--dry-run]
+```
+
+* Every window is scored, 50 ms apart, without onset detection. The clips are pending until a person confirms them in the Mined tab, like clips from live detection.
+* Recordings behind the project's `test.csv` and `val.csv` are refused. List other recordings that must not give training clips (test or threshold recordings), and known target moments, in `data_library/mining_skip.csv`:
+
+```csv
+file,start_s,end_s,sha256,reason
+rio*.wav,,,,reserved for a test
+session.wav,12.4,13.6,,clink
+```
+
+* A model rarely makes false calls on recordings it was trained on, so mine new recordings, or use a model that hasn't heard them.
+
 ### Mine Detections (collect hard examples live)
 
 Save detected clips during live inference for review. Set which classes to mine in `[targets]` (`mine = true`, including `_negative`); a class is mined at its `mine_threshold`, else at its `threshold`.

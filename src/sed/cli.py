@@ -1819,6 +1819,58 @@ def dataset_augment_cmd(
 # ---------------------------------------------------------------------------
 
 
+@dataset_app.command("mine")
+def dataset_mine_cmd(
+    paths: list[Path] = typer.Argument(
+        ..., help="Recordings or folders without the target sound (folders recurse)."),
+    project: str = typer.Option(..., "--project", "-p", help="Project ID."),
+    model: str = typer.Option("", "--model", help="Model ID. Default: the active model."),
+    max_clips: int = typer.Option(100, "--max-clips", help="Clips to save for listening."),
+    per_recording: int = typer.Option(10, "--per-recording", help="Clips one recording may give."),
+    per_kind: int = typer.Option(4, "--per-kind", help="Clips that may look alike."),
+    min_score: float = typer.Option(0.2, "--min-score", help="Lowest model score to keep."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Count the calls; save nothing."),
+) -> None:
+    """Find a model's false calls in long recordings and save them for listening.
+
+    The clips wait in the Mined tab. None of them trains before a person has
+    confirmed it. Recordings behind the project's test and validation clips, and
+    those listed in data_library/mining_skip.csv, are refused.
+    """
+    _setup_logging()
+    from sed.runtime.mine_recordings import MiningSettings, mine_recordings
+
+    try:
+        settings = MiningSettings(
+            max_clips=max_clips, per_recording=per_recording,
+            per_kind=per_kind, min_score=min_score,
+        )
+        result = mine_recordings(
+            project, paths, model_id=model, settings=settings, write=not dry_run)
+    except (ValueError, FileNotFoundError) as exc:
+        console.print(f"[red]{escape(str(exc))}[/red]")
+        raise typer.Exit(1) from exc
+
+    summary = result.summary()
+    table = Table(title=f"False calls — {project}", header_style="bold")
+    for column, justify in (("recording", "left"), ("minutes", "right"),
+                            ("calls", "right"), ("selected", "right")):
+        table.add_column(column, justify=justify)
+    for row in summary["per_recording"]:
+        table.add_row(escape(row["name"]), f"{row['minutes']:.1f}",
+                      str(row["calls"]), str(row["selected"]))
+    console.print(table)
+    for path, reason in result.refused:
+        console.print(f"[yellow]not scanned:[/yellow] {escape(path.name)}: {escape(reason)}")
+    for reason, count in result.left_out.most_common():
+        console.print(f"[dim]{count} call(s) left out: {reason}[/dim]")
+    if dry_run:
+        console.print(f"{len(result.selected)} clip(s) would be saved")
+    else:
+        console.print(
+            f"[green]{len(result.saved)} clip(s) wait in the Mined tab[/green]")
+
+
 @app.command("train")
 def train_cmd(
     project: str = typer.Option(...),
